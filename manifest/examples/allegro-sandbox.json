@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "allegro-sandbox",
+  "version": "1.0.0",
+  "auth": { "method": "oauth2-device", "secretRef": "seller-token" },
+  "config": [{ "key": "marketplace", "type": "string", "required": true }],
+  "capabilities": [
+    { "operation": "READ_LISTINGS", "contractVersion": 1, "grants": ["listings:read"], "webhooks": [] },
+    { "operation": "PUBLISH", "contractVersion": 2, "grants": ["listings:commands", "catalog:content"], "webhooks": [] },
+    { "operation": "UPDATE_CONTENT", "contractVersion": 1, "grants": ["listings:commands", "catalog:content"], "webhooks": [] },
+    { "operation": "UPDATE_PRICE", "contractVersion": 2, "grants": ["listings:commands"], "webhooks": [] },
+    { "operation": "UPDATE_STOCK", "contractVersion": 3, "grants": ["listings:commands"], "webhooks": [] },
+    { "operation": "END", "contractVersion": 1, "grants": ["listings:commands"], "webhooks": [] }
+  ]
+}
