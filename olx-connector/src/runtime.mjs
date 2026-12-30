@@ -14,12 +14,12 @@ async function login(session, env, dir) {
     throw new OlxError("Invalid local login port");
   const file = join(dir, "start-url");
   return new Promise((resolve, reject) => {
-    const { start, server } = loginServer(
+    const { start, server, expire } = loginServer(
       session,
       env.OLX_REDIRECT_URI,
       finish,
     );
-    const timer = setTimeout(() => finish(false), 300000);
+    const timer = setTimeout(expire, 300000);
     let created = false;
     function finish(ok) {
       clearTimeout(timer);
@@ -29,7 +29,7 @@ async function login(session, env, dir) {
         else reject(new OlxError("OLX login failed or expired"));
       });
     }
-    server.on("error", () => finish(false));
+    server.on("error", expire);
     server.listen(port, "127.0.0.1", () => {
       try {
         writeFileSync(file, start, { mode: 0o600, flag: "wx" });
@@ -38,13 +38,17 @@ async function login(session, env, dir) {
           "Open the one-time address in " + file + " within five minutes",
         );
       } catch {
-        finish(false);
+        expire();
       }
     });
   });
 }
 
-export async function run(env, mode) {
+export async function run(
+  env,
+  mode,
+  stateRoot = fileURLToPath(new URL("../.state/", import.meta.url)),
+) {
   process.umask(0o077);
   if (!["doctor", "preview", "login", "orders"].includes(mode))
     throw new OlxError("Unknown OLX command");
@@ -52,9 +56,7 @@ export async function run(env, mode) {
   if (mode !== "login" && env.OLX_ACCESS_TOKEN)
     return inspect(env, mode === "preview", fetch, mode === "orders");
   const scope = sessionScope(config, env);
-  const dir = fileURLToPath(
-    new URL("../.state/" + scope + "/", import.meta.url),
-  );
+  const dir = join(stateRoot, scope);
   const journal = openJournal({ dir, scope });
   try {
     const session = createSession({ env, config, journal });

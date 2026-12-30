@@ -60,6 +60,19 @@ export function fixture() {
   const rows = new Map(),
     sales = new Map(),
     writes = [];
+  const feeds = new Map();
+  function changes(kind) {
+    if (!feeds.has(kind)) feeds.set(kind, { versions: new Map(), ids: [] });
+    const { versions, ids } = feeds.get(kind);
+    for (const [key, row] of kind === "orders" ? sales : rows) {
+      const version = JSON.stringify(row);
+      if (versions.get(key) !== version) {
+        versions.set(key, version);
+        ids.push(key);
+      }
+    }
+    return ids;
+  }
   const flags = { seller: 42, loseResponse: false, increase: false };
   async function transport(url, init) {
     const target = new URL(url);
@@ -69,7 +82,7 @@ export function fixture() {
     if (path === "users/me") return Response.json({ id: flags.seller });
     const [, id] = path.split("/");
     if (path.startsWith("status/")) {
-      const keys = [...(id === "orders" ? sales : rows).keys()];
+      const keys = changes(id);
       const offset = Number(target.searchParams.get("cursor"));
       return Response.json({
         data: keys.slice(offset),

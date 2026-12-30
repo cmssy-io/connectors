@@ -163,6 +163,8 @@ export function saleDocument(sale, { marketplace, account, namespace }) {
 // sharing this journal. File journals already exclude a second process.
 const syncs = new WeakMap();
 
+export class SaleChangedError extends Error {}
+
 export function createConnector({
   cmssy,
   marketplace,
@@ -299,7 +301,8 @@ export function createConnector({
     const budget = budgetFor(entry);
     if (!(clock().getTime() < budget.deadlineMs))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "WRITE_OUTCOME_UNKNOWN");
-    const result = await marketplace.result(key, budget);
+    const { action } = plan(entry.command, entry.payload, identity.namespace);
+    const result = await marketplace.result(key, { ...budget, action });
     if (result) return record(key, { ...entry, state: "APPLIED", result });
     const retryAt = await marketplace.pendingUntil?.(key);
     // A due receipt (including Retry-After: 0) may have exhausted this
@@ -352,7 +355,8 @@ export function createConnector({
     const verified = command.operation === "PUBLISH" && created &&
       created.start <= Date.parse(observedAt) && created.end > entry.startedAt;
     const priced = command.contractVersion === PRICE_CONTRACT;
-    if (!seen || (priced && !isMoney(seen.price)))
+    if (!seen || (priced && !isMoney(seen.price)) ||
+        (command.contractVersion === STOCK_CONTRACT && !Number.isSafeInteger(seen.quantity)))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "READBACK_MISSING");
     return reporting(key, entry, {
       outcome: "SUCCEEDED",
@@ -575,10 +579,12 @@ export function createConnector({
   async function observeStock({ listingId, externalOfferId }) {
     const before = await marketplace.offer(externalOfferId);
     if (!before) throw new Error("The marketplace has no such offer");
+    if (!Number.isSafeInteger(before.quantity)) throw new Error("Stock not observable");
     // Cover the account through the first read, including retired offers.
     const observedAt = clock().toISOString();
     const sold = await marketplace.sales();
     const seen = await marketplace.offer(externalOfferId);
+    if (!Number.isSafeInteger(seen?.quantity)) throw new Error("Stock not observable");
     const reconciled =
       seen.version === before.version &&
       sold.every((sale) => journal.get(keyOf("sale", sale.id))?.state === "DONE");
@@ -690,7 +696,7 @@ export function createConnector({
     const sent = digest(document);
     const known = journal.get(key);
     if (known && known.state !== "REFUSED" && known.sent !== sent)
-      throw new Error("The sale changed on the marketplace after its import began");
+      throw new SaleChangedError("The sale changed on the marketplace after its import began");
     if (known?.state === "DONE") return known.sale;
     let imported =
       ["SENDING", "WAITING"].includes(known?.state)
@@ -710,6 +716,7 @@ export function createConnector({
       saleId,
       status: imported.status,
       orderId: imported.orderId,
+      ...(imported.blocked && { blocked: true }),
       offers: imported.lines.map((line) => line.offerSource?.status ?? "UNKNOWN"),
     };
     const attributed = !marketplace.documentForSale ||

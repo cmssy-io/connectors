@@ -1,10 +1,11 @@
 // @ts-check
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, randomInt } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openJournal, readConfig } from "../../channel-connector/src/index.mjs";
 import { run } from "../src/runtime.mjs";
@@ -157,13 +158,14 @@ test("run preview goes through global fetch and the real SDK without touching di
 test("run refreshes an expired disk session once and later restarts reuse it", async (t) => {
   const env = {
     ...base,
-    OLX_CLIENT_ID: String(randomInt(1e9, 1e12)),
+    OLX_CLIENT_ID: "123",
     OLX_CLIENT_SECRET: "fixture-client-secret",
     OLX_REDIRECT_URI: "https://qa.example.org/oauth/callback",
     OLX_VAULT_KEY: randomBytes(32).toString("base64url"),
   };
-  const dir = stateDir(env);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = mkdtempSync(join(tmpdir(), "olx-session-"));
+  const dir = join(root, sessionScope(readConfig(env), env));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const seed = openJournal({ dir, scope: sessionScope(readConfig(env), env) });
   try {
     const session = createSession({
@@ -200,7 +202,7 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
     accountVerified: true,
     contractVersion: 1,
   };
-  assert.deepEqual(await run(env, "doctor"), verified);
+  assert.deepEqual(await run(env, "doctor", root), verified);
   assert.deepEqual(
     net.grants,
     [
@@ -213,7 +215,7 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
     ],
     "An expired stored session must spend the stored refresh token exactly once.",
   );
-  assert.deepEqual(await run(env, "doctor"), verified);
+  assert.deepEqual(await run(env, "doctor", root), verified);
   assert.equal(
     net.grants.length,
     1,
@@ -370,12 +372,23 @@ test("a publish whose response was lost before a crash is adopted after restart,
 test("the CLI exits 1 with a safe one-line reason and prints nothing to stdout", () => {
   const cwd = fileURLToPath(new URL("..", import.meta.url));
   const cli = (mode, env) =>
-    spawnSync(process.execPath, ["src/cli.mjs", mode], {
-      cwd,
-      env,
-      encoding: "utf8",
-      timeout: 20000,
-    });
+    spawnSync(
+      process.execPath,
+      [
+        "--import=data:text/javascript," +
+          encodeURIComponent(
+            "globalThis.fetch = async () => { throw Error('offline') }",
+          ),
+        "src/cli.mjs",
+        mode,
+      ],
+      {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: 20000,
+      },
+    );
   const valid = { ...base, OLX_ACCESS_TOKEN: "static-olx-token" };
   const cases = [
     ["publish", valid, "Unknown OLX command\n"],
@@ -400,4 +413,32 @@ test("the CLI exits 1 with a safe one-line reason and prints nothing to stdout",
       "A refused command must fail the shell, or a scheduler reads it as success.",
     );
   }
+});
+
+test("lost import response recovers the sale through result after a restart", async (t) => {
+  const { w, restart } = restartable(t);
+  await w.publish();
+  w.buy();
+  const sales = w.cmssy.sales;
+  const send = sales.import;
+  const query = sales.result;
+  const calls = [];
+  sales.import = async (input) => {
+    calls.push("import");
+    await send(input);
+    throw new Error("response dropped");
+  };
+  sales.result = async (input) => {
+    calls.push("result");
+    assert.equal(input.saleId, orderId);
+    assert.deepEqual(input.source, { marketplace: "olx", account: "42" });
+    assert.equal(input.offerSource, true);
+    return query(input);
+  };
+  await assert.rejects(w.worker.orders(since), /response dropped/);
+  const next = restart();
+  assert.equal((await next.worker.orders(since)).review, 0);
+  assert.deepEqual(calls, ["import", "result"]);
+  assert.equal(next.journal.get("order:" + orderId).stage, "IMPORTED");
+  assert.equal(w.operator.onHand(listing.sku), 3);
 });

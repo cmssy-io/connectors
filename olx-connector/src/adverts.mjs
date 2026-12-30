@@ -170,14 +170,14 @@ export async function planUpdate({
 }) {
   const seen = readManaged(row, link);
   requireAction(seen.state === "ACTIVE");
+  const base = editable(row);
+  requireAction(digest(base) === link.content);
   if (action.type === "STATE" && action.state === "ENDED")
     return {
       method: "POST",
       path: "adverts/" + link.id + "/commands",
       body: { command: "deactivate", is_success: false },
     };
-  const base = editable(row);
-  requireAction(digest(base) === link.content);
   const update = { method: "PUT", path: "adverts/" + link.id };
   switch (action.type) {
     case "CONTENT": {

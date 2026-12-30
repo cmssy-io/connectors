@@ -6,6 +6,8 @@ import { readOrder, saleForOrder, syncOrders } from "./orders.mjs";
 import { consumeFeed } from "./feed.mjs";
 import { OlxError } from "./olx.mjs";
 
+const cycles = new WeakMap();
+
 export function createPilot({
   partner,
   config,
@@ -37,7 +39,9 @@ export function createPilot({
     return (
       age >= 0 &&
       age < 60000 &&
-      reviewed().every(([, v]) => v.stage === "IMPORTED")
+      reviewed().every(
+        ([, v]) => v.stage === "IMPORTED" || v.stage === "ACKNOWLEDGED",
+      )
     );
   };
   const market = createMarketplace({
@@ -56,7 +60,9 @@ export function createPilot({
       saleForOrder(order, partner, market.binding, policy),
     sales: async () => {
       if (!reconciled()) throw new OlxError("OLX orders need reconciliation");
-      return reviewed().map(([key]) => ({ id: key.slice(6) }));
+      return reviewed()
+        .filter(([, v]) => v.stage === "IMPORTED")
+        .map(([key]) => ({ id: key.slice(6) }));
     },
   };
   const engine = createConnector({
@@ -67,14 +73,21 @@ export function createPilot({
     clock,
     config,
   });
-  const connector = {
-    ...engine,
-    async observeStock(input) {
-      const row = await market.offer(input.externalOfferId);
-      if (row?.quantity == null) throw new OlxError("OLX stock not observable");
-      return engine.observeStock(input);
+  const observer = createConnector({
+    faults: undefined,
+    cmssy,
+    journal,
+    clock,
+    config,
+    marketplace: {
+      ...marketplace,
+      async sales() {
+        // Cover sales up to the first stock read before certifying that observation.
+        await orders(undefined);
+        return marketplace.sales();
+      },
     },
-  };
+  });
   const importSnapshot = (order) =>
     createConnector({
       faults: undefined,
@@ -90,7 +103,7 @@ export function createPilot({
     const run = await syncOrders({
       partner,
       journal,
-      connector,
+      connector: engine,
       since,
       policy,
       maxPages,
@@ -123,7 +136,7 @@ export function createPilot({
       },
     });
     if (changes.hasMore) return { sales, changes, paused: true };
-    const commands = await connector.sync();
+    const commands = await engine.sync();
     return { sales, changes, commands, paused: false };
   }
   async function retryOrder(retryId) {
@@ -131,22 +144,54 @@ export function createPilot({
     return syncOrders({
       partner,
       journal,
-      connector,
+      connector: engine,
       policy,
       retryId,
       importSnapshot,
     });
   }
-  let tail = Promise.resolve();
+  async function acknowledgeCancellation(id, updatedAt) {
+    reconciledAt = null;
+    const key = "order:" + id;
+    const previous = journal.get(key);
+    if (
+      previous?.stage !== "REVIEW" ||
+      previous.status !== "CANCELLED" ||
+      previous.updatedAt !== updatedAt
+    )
+      throw new OlxError("No matching cancellation to review");
+    await engine.verifyAccount();
+    const current = await readOrder(partner, id);
+    if (
+      current.status !== previous.status ||
+      current.updatedAt !== updatedAt ||
+      current.blocked
+    )
+      throw new OlxError("Cancellation changed during review");
+    journal.put(key, { ...previous, stage: "ACKNOWLEDGED" });
+  }
   const serialize =
     (fn) =>
     (...args) => {
-      const run = tail.then(() => fn(...args));
-      tail = run.catch(() => {});
+      const run = (cycles.get(journal) ?? Promise.resolve()).then(() =>
+        fn(...args),
+      );
+      cycles.set(
+        journal,
+        run.then(
+          () => {},
+          () => {},
+        ),
+      );
       return run;
     };
   return {
-    connector,
+    connector: {
+      observeStock: serialize(observer.observeStock),
+      importSale: serialize(engine.importSale),
+      refreshDecision: serialize(engine.refreshDecision),
+    },
+    acknowledgeCancellation: serialize(acknowledgeCancellation),
     marketplace,
     cycle: serialize(cycle),
     orders: serialize(orders),

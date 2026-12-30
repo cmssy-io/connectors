@@ -4,7 +4,7 @@ Konektor działa jako osobny proces Node.js 22.12+ obok [channel-connector](../c
 
 ## Pierwsze uruchomienie
 
-Z katalogu olx-connector w repozytorium examples uruchom
+Z katalogu olx-connector w repozytorium connectors uruchom
 
 ```sh
 npm ci
@@ -39,7 +39,7 @@ npm run contract < /path/to/cmssy/apps/backend/schema.graphql
 Serwer logowania działa lokalnie i wymaga kontrolowanego wejścia HTTPS. Statyczna strona QA nie obsługuje tego serwera. Przed pierwszym rzeczywistym logowaniem podłącz obie ścieżki do jednego procesu albo zarejestruj oddzielną domenę testową w OLX.
 
 1. Skonfiguruj HTTPS na własnym hoście. Przekaż wyłącznie /oauth/start i /oauth/callback do lokalnego 127.0.0.1 na porcie OLX_LOGIN_PORT (domyślnie 4099). Wyłącz cache, logi parametrów zapytań i nagłówków autoryzacji oraz zewnętrzne skrypty dla obu tras. Nie udostępniaj katalogu projektu ani .state.
-2. W portalu OLX i OLX_REDIRECT_URI ustaw ten sam publiczny adres HTTPS zakończony /oauth/callback. Ustaw OLX_CLIENT_ID i OLX_CLIENT_SECRET. W OLX_VAULT_KEY umieść odrębny losowy klucz 32 bajtów w formacie base64url bez dopełnienia. Zachowaj go poza dziennikiem.
+2. W portalu OLX i OLX_REDIRECT_URI ustaw ten sam publiczny adres HTTPS zakończony /oauth/callback. Ustaw OLX_CLIENT_ID i OLX_CLIENT_SECRET. OLX wymaga zakresu `v2 read write`. Przechowuj token jak klucz z dostępem do zapisu, nawet gdy używasz tylko podglądu. W OLX_VAULT_KEY umieść odrębny losowy klucz 32 bajtów w formacie base64url bez dopełnienia. Zachowaj go poza dziennikiem.
 3. Uruchom `npm run login`. Otwórz jednorazowy adres z pliku wskazanego przez proces w tej samej przeglądarce, w której dokończysz zgodę. Link jest ważny 5 minut. W razie przerwania usuń wygasły plik start-url dopiero po upewnieniu się, że proces już nie działa.
 4. Tokeny są szyfrowane AES-256-GCM. Kontekst obejmuje serwer, workspace, integrację, konto, sprzedawcę, aplikację i adres powrotu. Po odpowiedzi 429 ponów później. Po utracie odpowiedzi podczas odświeżania zaloguj się ponownie. Nie powtarzaj w ciemno użytego tokenu odświeżania.
 
@@ -47,6 +47,6 @@ Serwer logowania działa lokalnie i wymaga kontrolowanego wejścia HTTPS. Statyc
 
 - Wzorzec uruchomienia znajduje się w [fixture.mjs](src/fixture.mjs). Profil testowy, kategoria, słownik atrybutów, stawka VAT i warunki przyjęcia zamówień są danymi syntetycznymi. Przed podłączeniem sprzedawcy pobierz wymagania dla jego kategorii. Potwierdź dane kontaktowe, lokalizację, obowiązki GPSR, dostępność Przesyłek i pakiety. Nie publikuj testowych ogłoszeń na koncie klienta.
 - [Pilot](src/pilot.mjs) przetwarza zmiany zamówień, następnie zmiany ogłoszeń i polecenia z Cmssy. Dziennik rozdziela oba kursory. Zapisuje je po obsłużeniu strony. Problemy transportowe zatrzymują postęp. Nieznany status, wstrzymana wypłata, brak mapowania i niewyjaśnione kwoty trafiają do REVIEW. Po wyjaśnieniu użyj retryOrder(id) i ponownie odczytaj zmiany. Sprawdź powiązanie oferty z SKU przed importem. Numer external_id nie jest SKU.
-- **Zamówienia** dotyczą Przesyłek OLX. Symulator zakłada cenę jednostkową w groszach i stan ACCEPTED. Potwierdź te założenia na odpowiedzi OLX przed włączeniem importu. Różnicy między sumą pozycji a płatnością nie przypisujemy do dostawy. Dane faktury i śledzenia nie trafiają do dziennika. Anulowanie nie wywołuje automatycznego zwrotu pieniędzy ani przywrócenia zapasu. Brak automatycznej akceptacji zamówień i pobierania etykiet. Sprzedaż przez wiadomość lub odbiór osobisty wymaga oddzielnej rejestracji.
+- **Zamówienia** dotyczą Przesyłek OLX. Symulator zakłada cenę jednostkową w groszach i stan ACCEPTED. Potwierdź te założenia na odpowiedzi OLX przed włączeniem importu. Różnicy między sumą pozycji a płatnością nie przypisujemy do dostawy. Dane faktury i śledzenia nie trafiają do dziennika. Po ręcznym rozliczeniu trwałego CANCELLED wywołaj `acknowledgeCancellation(id, updatedAt)` dla sprawdzonej wersji zamówienia. Konektor ponownie sprawdzi status i datę w OLX. Anulowanie nie wywołuje automatycznego zwrotu pieniędzy ani przywrócenia zapasu. Brak automatycznej akceptacji zamówień i pobierania etykiet. Sprzedaż przez wiadomość lub odbiór osobisty wymaga oddzielnej rejestracji.
 - **Oferty** mają jawny identyfikator zewnętrzny. Po utracie odpowiedzi POST konektor szuka dokładnie jednego dopasowania i potwierdza dane przez ponowny odczyt. Brak jednoznacznego wyniku wymaga decyzji operatora. Sprawdź format odpowiedzi po moderacji, pola automatycznie zmieniane przez OLX i status po dezaktywacji. PUT nie gwarantuje atomowej ochrony przed równoczesną edycją na OLX.
 - **Stany i ceny** zmieniają się w odpowiedzi na polecenia Cmssy. Cena musi być stała i wyrażona w PLN. Liczby sztuk dotyczą tylko Przesyłek OLX. Na starcie wymagamy 1-1000, przy zmianie 0-1000. Zero nie kończy ogłoszenia. Potwierdź odczyt quantity z API. Zwiększenie wymaga dodatkowego zatwierdzenia. Limit świeżości odczytu zamówień wynosi minutę. Opóźniony strumień OLX może nie zawierać najnowszej sprzedaży. Przed uruchomieniem cyklicznych zapisów wymagane jest potwierdzenie rozliczenia sprzedaży i kontrolowany test współbieżności.

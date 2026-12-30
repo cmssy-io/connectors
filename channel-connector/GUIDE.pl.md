@@ -75,8 +75,8 @@ sequenceDiagram
 Użyj Node.js 22.12 lub nowszego. Po pobraniu kodu demo i testy zgodności działają bez konta i sieci.
 
 ```sh
-git clone https://github.com/cmssy-io/examples.git
-cd examples/channel-connector
+git clone https://github.com/cmssy-io/connectors.git
+cd connectors/channel-connector
 npm ci
 npm run demo
 npm run conformance

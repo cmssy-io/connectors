@@ -358,3 +358,211 @@ test("unknown write without a unique OLX match is never repeated", async (t) => 
   assert.equal(w.writes.length, 1);
   assert.equal(w.rows.size, 1);
 });
+
+test("stock proof polls sales between observations and imports a new sale", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  w.buy();
+  const result = await observe(w, id);
+  assert.equal(result.reconciled, true);
+  assert.equal(result.quantity, 3);
+  assert.equal(w.operator.onHand(listing.sku), 3);
+  assert.equal(w.journal.get("order:" + orderId).stage, "IMPORTED");
+});
+
+test("stock proof never stores an unreadable second observation", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  const send = w.partner.request;
+  let reads = 0;
+  w.partner.request = async (method, path, body) => {
+    if (path === "adverts/500" && ++reads === 2)
+      delete w.rows.get("500").quantity;
+    return send(method, path, body);
+  };
+  await assert.rejects(observe(w, id), /not observable/);
+  assert.equal(w.operator.listing(id).stock, null);
+});
+
+test("an approved quantity cannot exceed the remaining local stock", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  await observe(w, id);
+  w.flags.increase = true;
+  w.operator.setOnHand(listing.sku, 7);
+  const queued = w.operator.queue(id, "UPDATE_STOCK", "before-reservation");
+  w.operator.setOnHand(listing.sku, 3);
+  await w.worker.cycle(since);
+  assert.equal(w.operator.command(queued.commandId).status, "REJECTED");
+  assert.equal(w.rows.get("500").quantity, 5);
+});
+
+test("END refuses a seller edit before deactivation", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  w.rows.get("500").title = "Nowy tytuł";
+  assert.equal((await w.command(id, "END")).outcome, "REJECTED");
+  assert.equal(w.writes.length, 1);
+  assert.equal(w.rows.get("500").status, "active");
+});
+
+test("a conflicting receipt cannot confirm an unrelated END", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  const queued = w.operator.queue(id, "END", "end-conflict");
+  const key = [
+    w.config.workspaceId,
+    w.config.accountId,
+    "command",
+    queued.commandId,
+  ].join("/");
+  await w.worker.marketplace.apply(key, {
+    type: "PRICE",
+    offerId: "500",
+    observed: money(2999),
+    price: money(3199),
+  });
+  await w.worker.cycle(since);
+  assert.notEqual(w.operator.command(queued.commandId).status, "SUCCEEDED");
+  assert.equal(w.rows.get("500").status, "active");
+  assert.equal(w.operator.listing(id).bindings[0].validTo, null);
+});
+
+test("two workers sharing an open journal dispatch one POST", async (t) => {
+  const w = setup(t);
+  const second = createPilot({
+    ...w,
+    profile,
+    available: async () => 2,
+    policy: {},
+    approveIncrease: () => false,
+  });
+  w.operator.setOnHand(listing.sku, 2);
+  await w.worker.orders(since);
+  await second.orders(since);
+  const apply = (worker) =>
+    worker.marketplace.apply("same", {
+      type: "CREATE",
+      offer: { ...listing, media: [] },
+    });
+  const [a, b] = await Promise.all([apply(w.worker), apply(second)]);
+  assert.equal(w.writes.length, 1);
+  assert.deepEqual(a, b);
+});
+
+test("blocked imports pause even with matching lines and an order id", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  const send = w.cmssy.sales.import;
+  w.cmssy.sales.import = async (input) => ({
+    ...(await send(input)),
+    blocked: true,
+  });
+  assert.equal((await w.worker.cycle(since)).paused, true);
+  assert.equal(w.journal.get("order:" + orderId).stage, "REVIEW");
+  assert.equal((await w.worker.retryOrder(orderId)).stage, "IMPORTED");
+  assert.equal(w.operator.onHand(listing.sku), 3);
+});
+
+test("uppercase UUID in the feed uses one canonical sale identity", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  const send = w.partner.request;
+  w.partner.request = async (method, path, body) => {
+    if (path.startsWith("status/orders?"))
+      return {
+        data: [orderId.toUpperCase(), orderId],
+        nextCursor: "case",
+        hasMore: false,
+      };
+    if (path === "orders/" + orderId)
+      return { ...w.sales.get(orderId), id: orderId.toUpperCase() };
+    return send(method, path, body);
+  };
+  assert.equal((await w.worker.orders(since)).review, 0);
+  assert.equal(w.journal.get("order:" + orderId).stage, "IMPORTED");
+  assert.equal(w.operator.onHand(listing.sku), 3);
+});
+
+test("operator may acknowledge only the exact cancellation reviewed", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  const sale = w.sales.get(orderId);
+  sale.status = "CANCELLED";
+  assert.equal((await w.worker.cycle(since)).paused, true);
+  const reviewed = sale.updated_at;
+  sale.updated_at = w.clock().toISOString();
+  await assert.rejects(
+    w.worker.acknowledgeCancellation(orderId, reviewed),
+    /changed/,
+  );
+  assert.equal((await w.worker.cycle(since)).paused, true);
+  await w.worker.retryOrder(orderId);
+  await w.worker.acknowledgeCancellation(orderId, sale.updated_at);
+  assert.equal((await w.worker.cycle(since)).paused, false);
+  assert.equal(w.operator.onHand(listing.sku), 5);
+  assert.equal(w.rows.get("500").quantity, 3);
+});
+
+test("price readback detects a PUT that reset stock", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  const send = w.partner.request;
+  w.partner.request = async (method, path, body) => {
+    const ack = await send(method, path, body);
+    if (method === "PUT") delete w.rows.get("500").quantity;
+    return ack;
+  };
+  w.operator.edit(id, { price: money(3399) });
+  assert.equal((await w.command(id, "UPDATE_PRICE")).state, "UNKNOWN");
+  assert.equal(w.writes.length, 2);
+});
+
+test("a later cancellation of an imported order is reviewed without restocking", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  await w.worker.orders(since);
+  const row = w.sales.get(orderId);
+  row.status = "CANCELLED";
+  row.updated_at = w.clock().toISOString();
+  assert.equal((await w.worker.cycle(since)).paused, true);
+  assert.equal(w.journal.get("order:" + orderId).stage, "REVIEW");
+  assert.equal(w.operator.onHand(listing.sku), 3);
+});
+
+test("a changed checkout goes to review without losing the next order", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  await w.worker.orders(since);
+  const row = w.sales.get(orderId);
+  const next = {
+    ...structuredClone(row),
+    id: "501c2baf-af64-4dfb-b1b4-24d16e410066",
+  };
+  row.items[0].price.value += 1;
+  row.cost.total += 2;
+  row.updated_at = w.clock().toISOString();
+  w.sales.set(next.id, next);
+  const result = await w.worker.orders(since);
+  assert.equal(result.review, 1);
+  assert.equal(w.journal.get("order:" + orderId).reason, "SALE_CHANGED");
+  assert.equal(w.journal.get("order:" + next.id).stage, "IMPORTED");
+  assert.equal(w.operator.onHand(listing.sku), 1);
+});
+
+test("numeric feed ids remain exact strings through order import", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  const id = "9999999999999999999";
+  const row = w.sales.get(orderId);
+  w.sales.delete(orderId);
+  w.sales.set(id, { ...row, id });
+  assert.equal((await w.worker.orders(since)).review, 0);
+  assert.equal(w.journal.get("order:" + id).stage, "IMPORTED");
+});

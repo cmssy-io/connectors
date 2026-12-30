@@ -153,3 +153,52 @@ test("a rate-limited refresh keeps the grant, rotated tokens await seller verifi
   assert.equal(w.grants.length, 3);
   assert.equal(w.grants[2].refresh_token, "refresh-example-1");
 });
+
+test("the login deadline cannot close the journal during an accepted callback", async (t) => {
+  const w = setup();
+  let notify = () => {},
+    release = () => {};
+  const accepted = new Promise((resolve) => {
+    notify = () => resolve(undefined);
+  });
+  const resume = new Promise((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const results = [];
+  const { start, server, expire } = loginServer(
+    {
+      begin: w.session.begin,
+      async finish(id, params) {
+        notify();
+        await resume;
+        await w.session.finish(id, params);
+      },
+    },
+    w.opts.env.OLX_REDIRECT_URI,
+    (ok) => results.push(ok),
+  );
+  server.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw Error("No port");
+  const origin = "http://127.0.0.1:" + address.port;
+  const init = await fetch(origin + start.slice(new URL(start).origin.length), {
+    redirect: "manual",
+  });
+  const cookie = init.headers.get("set-cookie").split(";")[0];
+  const state = new URL(init.headers.get("location")).searchParams.get("state");
+  const callback = fetch(origin + "/oauth/callback?code=ok&state=" + state, {
+    headers: { cookie },
+  });
+  await accepted;
+  try {
+    expire();
+    assert.deepEqual(results, []);
+  } finally {
+    release();
+  }
+  assert.equal((await callback).status, 200);
+  assert.deepEqual(results, [true]);
+  assert.equal(await w.session.accessToken(), "access-example-1");
+});

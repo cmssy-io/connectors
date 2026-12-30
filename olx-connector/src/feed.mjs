@@ -5,7 +5,8 @@ const MAX_PAGE_IDS = 1000;
 const MAX_CURSOR_LENGTH = 1024;
 const SINCE =
   /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
-const ID = /^(?:[1-9]\d{0,18}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+export const feedId =
+  /^(?:[1-9]\d{0,18}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 
 export class FeedError extends Error {
   constructor(code, message) {
@@ -47,7 +48,7 @@ function readPage(page, visited, cursor) {
     page.data.length > MAX_PAGE_IDS ||
     typeof page.hasMore !== "boolean" ||
     !isCursor(page.nextCursor) ||
-    !page.data.every((id) => typeof id === "string" && ID.test(id))
+    !page.data.every((id) => typeof id === "string" && feedId.test(id))
   )
     throw new FeedError("INVALID_PAGE", "Invalid OLX feed page");
   if (

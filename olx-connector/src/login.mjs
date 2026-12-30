@@ -28,6 +28,12 @@ export function loginServer(session, redirect, done, now = Date.now) {
     expected;
   const start = url.origin + "/oauth/start?ticket=" + ticket;
   const expires = now() + 300000;
+  let settled = false;
+  function expire() {
+    if (settled) return;
+    settled = true;
+    done(false);
+  }
   const server = createServer(async (req, res) => {
     const reject = () =>
       res.writeHead(400, headers).end("Invalid OLX login request");
@@ -43,7 +49,8 @@ export function loginServer(session, redirect, done, now = Date.now) {
     } catch {
       return reject();
     }
-    if (target.origin !== url.origin || now() >= expires) return reject();
+    if (settled || target.origin !== url.origin || now() >= expires)
+      return reject();
     if (ticket && target.href === start) {
       ticket = null;
       expected = random();
@@ -70,6 +77,8 @@ export function loginServer(session, redirect, done, now = Date.now) {
       cookies[0] !== cookie + "=" + expected
     )
       return reject();
+    // Once accepted, the bounded exchange owns completion and the journal lock.
+    settled = true;
     const id = expected;
     expected = null;
     let ok = false;
@@ -100,5 +109,5 @@ export function loginServer(session, redirect, done, now = Date.now) {
       );
     done(ok);
   });
-  return { start, server };
+  return { start, server, expire };
 }

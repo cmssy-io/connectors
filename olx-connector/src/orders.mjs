@@ -1,9 +1,9 @@
 // @ts-check
 import { creationTime } from "../../channel-connector/src/marketplace.mjs";
 import { OlxError, identifier } from "./olx.mjs";
-import { consumeFeed } from "./feed.mjs";
+import { SaleChangedError } from "../../channel-connector/src/index.mjs";
+import { consumeFeed, feedId } from "./feed.mjs";
 
-const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const amount = (n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
 class NeedsReview extends OlxError {}
 function check(ok) {
@@ -11,11 +11,13 @@ function check(ok) {
 }
 
 export async function readOrder(partner, id) {
-  check(typeof id === "string" && UUID.test(id));
+  check(typeof id === "string" && feedId.test(id));
+  id = id.toLowerCase();
   const body = await partner.request("GET", "orders/" + id);
   const row = body?.data ?? body;
   check(
-    row?.id === id &&
+    typeof row?.id === "string" &&
+      row.id.toLowerCase() === id &&
       typeof row.status === "string" &&
       /^[A-Z_]{1,60}$/.test(row.status) &&
       creationTime(row.created_at) &&
@@ -124,7 +126,8 @@ export async function syncOrders({
   retryId = undefined,
 }) {
   await connector.verifyAccount();
-  async function handle(id) {
+  async function handle(rawId) {
+    const id = rawId.toLowerCase();
     const order = await readOrder(partner, id);
     const key = "order:" + id;
     const previous = journal.get(key);
@@ -133,6 +136,13 @@ export async function syncOrders({
       Date.parse(order.updatedAt) < Date.parse(previous.updatedAt)
     )
       throw new OlxError("Stale OLX order");
+    if (
+      previous?.stage === "ACKNOWLEDGED" &&
+      previous.status === order.status &&
+      previous.updatedAt === order.updatedAt &&
+      !order.blocked
+    )
+      return;
     const receipt = {
       status: order.status,
       updatedAt: order.updatedAt,
@@ -152,12 +162,14 @@ export async function syncOrders({
     try {
       sale = await importSnapshot(order);
     } catch (error) {
+      if (error instanceof SaleChangedError) return review("SALE_CHANGED");
       if (!(error instanceof NeedsReview)) throw error;
       review("CHECK_AMOUNT_OR_MAPPING");
       return;
     }
     const matched =
       sale.status === "IMPORTED" &&
+      !sale.blocked &&
       sale.orderId &&
       sale.offers.length === order.items.length &&
       sale.offers.every((v) => v === "MATCHED");

@@ -22,7 +22,10 @@ try {
     for (const [name, fn] of Object.entries(methods)) {
       methods[name] = async (input) => {
         calls.push({ area, name, input: structuredClone(input) });
-        return fn(input);
+        const result = await fn(input);
+        if (area === "sales" && name === "import")
+          throw new Error("lost import response");
+        return result;
       };
     }
   }
@@ -30,6 +33,7 @@ try {
   w.operator.edit(id, { price: money(3199) });
   await w.command(id, "UPDATE_PRICE");
   w.buy();
+  await assert.rejects(w.worker.orders(since), /lost import response/);
   await w.worker.orders(since);
   await w.worker.connector.observeStock({
     listingId: id,
@@ -89,6 +93,7 @@ for (const name of [
   "listings.observeStock",
   "sales.check",
   "sales.import",
+  "sales.result",
 ])
   assert.ok(names.has(name), name);
 console.log(

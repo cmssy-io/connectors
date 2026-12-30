@@ -9,6 +9,8 @@ import {
   requireAction,
 } from "./adverts.mjs";
 
+const writes = new WeakMap();
+
 export function createMarketplace({
   partner,
   journal,
@@ -30,9 +32,9 @@ export function createMarketplace({
   }
 
   // Persist the intent before dispatch. A lost POST can only be resolved by a unique match.
-  async function result(key) {
+  async function result(key, { action = undefined } = {}) {
     const entry = journal.get("write:" + key);
-    if (!entry) return null;
+    if (!entry || (action && digest(action) !== entry.sent)) return null;
     if (entry.result) return entry.result;
     let { link } = entry;
     if (!link.id) {
@@ -81,7 +83,7 @@ export function createMarketplace({
       if (!receipt) throw new OlxError("OLX write pending review");
       return receipt;
     }
-    let link, plan;
+    let link, plan, preservedQuantity;
     if (action.type === "CREATE") {
       const externalId = digest([identity, profile.scope, key]).slice(0, 32);
       const body = createBody(
@@ -111,10 +113,24 @@ export function createMarketplace({
         journal.put("write:" + key, { sent, link, result: receipt });
         return receipt;
       }
+      if (
+        plan.method === "PUT" &&
+        action.type !== "QUANTITY" &&
+        row.ad_delivery?.delivery_package_ids?.length
+      ) {
+        preservedQuantity = readManaged(row, link).quantity;
+        requireAction(preservedQuantity !== null);
+      }
       // The order sweep or operator decision can take time. Re-read before the PUT.
       const last = await detail(link.id);
       if (digest(last) !== digest(row))
         throw new OlxError("OLX changed during preparation");
+    }
+    if (action.type === "QUANTITY" && action.quantity > 0) {
+      const remaining = await available(link.sku);
+      requireAction(
+        Number.isSafeInteger(remaining) && action.quantity <= remaining,
+      );
     }
     if (
       action.type === "CREATE" ||
@@ -126,7 +142,8 @@ export function createMarketplace({
       link,
       state: action.type === "STATE" ? "ENDED" : "ACTIVE",
       amount: action.offer?.price?.amountMinor ?? action.price?.amountMinor,
-      quantity: "quantity" in plan.body ? plan.body.quantity : undefined,
+      quantity:
+        "quantity" in plan.body ? plan.body.quantity : preservedQuantity,
     };
     if (deadlineMs - clock().getTime() < 25000)
       throw new OlxError("OLX lease too short");
@@ -142,10 +159,17 @@ export function createMarketplace({
     return receipt;
   }
 
-  let tail = Promise.resolve();
   function apply(key, action, options) {
-    const run = tail.then(() => dispatch(key, action, options));
-    tail = run.catch(() => {});
+    const run = (writes.get(journal) ?? Promise.resolve()).then(() =>
+      dispatch(key, action, options),
+    );
+    writes.set(
+      journal,
+      run.then(
+        () => {},
+        () => {},
+      ),
+    );
     return run;
   }
   return {
