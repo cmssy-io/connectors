@@ -6,6 +6,8 @@ Run marketplace adapters outside Cmssy. The shared engine uses the Commerce API 
 - [Channel connector](./channel-connector/README.md) provides the shared engine, a fake marketplace and recovery tests. Follow the [English](./channel-connector/GUIDE.md) or [Polish guide](./channel-connector/GUIDE.pl.md) to build another adapter.
 - [Allegro Sandbox](./allegro-connector/README.md) covers orders, payments, refunds and inventory. The [listing adapter](./allegro-connector/CHANNEL.md) uses the shared engine.
 
+- [Installation contract](./CONTRACT.md) and [operational progress](./progress/README.md) cover offline recovery.
+
 ## Run locally
 
 Use Node.js 22.12 or later. Keep the connector directories together. The following commands need no marketplace account or workspace key.
