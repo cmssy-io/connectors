@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "scripts": {
     "demo": "node src/demo.mjs",
@@ -11,6 +11,7 @@
     "preview": "node --env-file-if-exists=.env src/cli.mjs preview",
     "test": "node --test test/*.test.mjs",
     "login": "node --env-file-if-exists=.env src/cli.mjs login",
+    "disconnect": "node --env-file-if-exists=.env src/cli.mjs disconnect",
     "orders": "node --env-file-if-exists=.env src/cli.mjs orders",
     "lifecycle": "node src/lifecycle.mjs",
     "contract": "node test/check-schema.mjs",

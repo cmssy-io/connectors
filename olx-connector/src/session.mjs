@@ -1,34 +1,40 @@
 // @ts-check
-import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
-import { createOAuth } from "./oauth.mjs";
+import { createOAuth, OAuthError } from "./oauth.mjs";
 import { createOlxReader, identifier, OlxError } from "./olx.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
 
-export function sessionScope(config, env) {
-  return digest([
-    "olx-pl",
-    config.apiUrl,
-    config.workspaceId,
-    config.integrationId,
-    config.accountId,
-    identifier(env.OLX_SELLER_ID),
-    env.OLX_CLIENT_ID,
-    env.OLX_REDIRECT_URI,
-  ]);
+function binding(config, env) {
+  if (
+    (config.environment !== undefined && config.environment !== "PRODUCTION") ||
+    typeof config.apiUrl !== "string" ||
+    !config.apiUrl
+  )
+    throw new OlxError("Invalid OLX installation");
+  return {
+    workspaceId: config.workspaceId,
+    integrationId: config.integrationId,
+    environment: "PRODUCTION",
+    accountId: config.accountId,
+    marketplace: "olx-pl",
+    sellerId: identifier(env.OLX_SELLER_ID),
+    // A client registration is specific to its callback and Cmssy server.
+    clientId: digest([env.OLX_CLIENT_ID, env.OLX_REDIRECT_URI, config.apiUrl]),
+  };
 }
 
-// openJournal holds a single-writer process lock for the entire login / refresh.
+export function sessionScope(config, env) {
+  return digest(binding(config, env));
+}
+
 export function createSession({
   config,
   env,
-  journal,
+  vault,
   transport = fetch,
   now = Date.now,
 }) {
-  const scope = sessionScope(config, env);
-  const key = Buffer.from(env.OLX_VAULT_KEY ?? "", "base64url");
-  if (key.length !== 32 || key.toString("base64url") !== env.OLX_VAULT_KEY)
-    throw new OlxError("Set OLX_VAULT_KEY to a private 32-byte base64url key");
+  const installation = binding(config, env);
+  const scope = digest(installation);
   const oauth = createOAuth({
     clientId: env.OLX_CLIENT_ID,
     clientSecret: env.OLX_CLIENT_SECRET,
@@ -36,92 +42,53 @@ export function createSession({
     transport,
     now,
   });
-  const name = "tokens:" + scope;
-  async function save(tokens, rotation = false) {
-    const sealed = seal(tokens);
-    if (rotation) journal.put(name, { ...sealed, unverified: true });
-    await createOlxReader({
-      token: tokens.accessToken,
-      sellerId: env.OLX_SELLER_ID,
+  const grant = vault.scope(installation);
+  const verify = (token) =>
+    createOlxReader({
+      token,
+      sellerId: installation.sellerId,
       transport,
     }).verifySeller();
-    journal.put(name, sealed);
-    return tokens.accessToken;
-  }
-  function seal(tokens) {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(scope));
-    const data = Buffer.concat([
-      cipher.update(JSON.stringify(tokens)),
-      cipher.final(),
-    ]);
-    return {
-      iv: iv.toString("base64url"),
-      tag: cipher.getAuthTag().toString("base64url"),
-      data: data.toString("base64url"),
-    };
-  }
-  async function load() {
-    const sealed = journal.get(name);
-    if (!sealed?.data) throw new OlxError("Run OLX login again");
-    let tokens;
+
+  async function refresh(refreshToken) {
     try {
-      const decipher = createDecipheriv(
-        "aes-256-gcm",
-        key,
-        Buffer.from(sealed.iv, "base64url"),
-      );
-      decipher.setAAD(Buffer.from(scope));
-      decipher.setAuthTag(Buffer.from(sealed.tag, "base64url"));
-      tokens = JSON.parse(
-        Buffer.concat([
-          decipher.update(Buffer.from(sealed.data, "base64url")),
-          decipher.final(),
-        ]).toString(),
-      );
-    } catch {
-      throw new OlxError("Cannot authenticate encrypted OLX credentials");
-    }
-    if (sealed.unverified && tokens.expiresAt > now()) return save(tokens);
-    if (tokens.expiresAt > now() + 60000) return tokens.accessToken;
-    // Once dispatched the refresh token may be spent, even when the response is lost.
-    journal.put(name, { refreshPending: true });
-    let rotated;
-    try {
-      rotated = await oauth.refresh(tokens.refreshToken);
+      return await oauth.refresh(refreshToken);
     } catch (error) {
-      if (error.code === "rate_limited") journal.put(name, sealed);
+      if (error instanceof OAuthError && error.revoked)
+        throw new OAuthError("REVOKED", "OLX authorization revoked");
       throw error;
     }
-    return save(rotated, true);
   }
-  let pending, active;
+
+  let pending;
   return {
-    begin(sessionId) {
+    async begin(sessionId) {
+      const { revision } = await grant.status();
       const flow = oauth.begin({ scope, sessionId });
-      pending = flow.pending;
+      pending = { authorization: flow.pending, revision };
       return flow.url;
     },
     async finish(sessionId, params) {
+      const attempt = pending;
+      pending = null;
+      if (attempt && (await grant.status()).revision !== attempt.revision)
+        throw new OAuthError("SUPERSEDED", "OLX session changed during login");
       const tokens = await oauth.finish({
         scope,
         sessionId,
         params,
-        take: async () => {
-          const result = pending;
-          pending = null;
-          return result;
-        },
+        take: async () => attempt?.authorization,
       });
-      await save(tokens);
+      if (now() >= attempt.authorization.expiresAt)
+        throw new OAuthError("expired", "OLX authorization expired");
+      await grant.authorize(tokens, verify, attempt.revision);
     },
     accessToken() {
-      if (!active)
-        active = load().finally(() => {
-          active = null;
-        });
-      return active;
+      return grant.accessToken({ refresh, verify });
+    },
+    async disconnect() {
+      pending = null;
+      await grant.disconnect();
     },
   };
 }

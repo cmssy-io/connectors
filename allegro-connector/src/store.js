@@ -27,3 +27,27 @@ export function createStore(root) {
     },
   };
 }
+
+// Keep credentials outside the sales journal and progress snapshots.
+export async function openSeller(root, env) {
+  const { createVault, openSqliteCredentials } = await import(
+    "../../credentials/index.mjs"
+  );
+  const encoded = env.ALLEGRO_VAULT_KEY;
+  const key = Buffer.from(encoded ?? "", "base64url");
+  if (key.length !== 32 || key.toString("base64url") !== encoded)
+    throw Error("Set ALLEGRO_VAULT_KEY to a private 32-byte base64url key");
+  const filename = join(fileURLToPath(root), "grants.sqlite");
+  const store = await openSqliteCredentials({ filename });
+  try {
+    const vault = createVault({
+      store,
+      keys: { local: encoded },
+      activeKeyId: "local",
+    });
+    return { vault, close: () => store.close() };
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
+}

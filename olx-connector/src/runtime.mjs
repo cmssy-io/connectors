@@ -1,8 +1,8 @@
 // @ts-check
 import { fileURLToPath } from "node:url";
-import { writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { openJournal, readConfig } from "../../channel-connector/src/index.mjs";
+import { readConfig } from "../../channel-connector/src/index.mjs";
 import { createSession, sessionScope } from "./session.mjs";
 import { loginServer } from "./login.mjs";
 import { OlxError } from "./olx.mjs";
@@ -12,6 +12,7 @@ async function login(session, env, dir) {
   const port = Number(env.OLX_LOGIN_PORT ?? 4099);
   if (!Number.isInteger(port) || port < 1024 || port > 65535)
     throw new OlxError("Invalid local login port");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, "start-url");
   return new Promise((resolve, reject) => {
     const { start, server, expire } = loginServer(
@@ -44,23 +45,69 @@ async function login(session, env, dir) {
   });
 }
 
+export async function openLocalVault(env, stateRoot, now = Date.now) {
+  const key = env.OLX_VAULT_KEY;
+  if (
+    typeof key !== "string" ||
+    key.length !== 43 ||
+    Buffer.from(key, "base64url").toString("base64url") !== key
+  )
+    throw new OlxError("Set OLX_VAULT_KEY to a private 32-byte base64url key");
+  const { createVault, openSqliteCredentials } =
+    await import("../../credentials/index.mjs");
+  mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
+  const store = await openSqliteCredentials({
+    filename: join(stateRoot, "credentials.sqlite"),
+  });
+  try {
+    const vault = createVault({
+      store,
+      keys: { v1: key },
+      activeKeyId: "v1",
+      now,
+    });
+    return { vault, close: () => store.close() };
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
+}
+
 export async function run(
   env,
   mode,
   stateRoot = fileURLToPath(new URL("../.state/", import.meta.url)),
 ) {
   process.umask(0o077);
-  if (!["doctor", "preview", "login", "orders"].includes(mode))
+  if (!["doctor", "preview", "login", "orders", "disconnect"].includes(mode))
     throw new OlxError("Unknown OLX command");
+  env = { ...env };
   const config = readConfig(env);
-  if (mode !== "login" && env.OLX_ACCESS_TOKEN)
+  if (env.OLX_ACCESS_TOKEN) {
+    if (
+      mode === "login" ||
+      mode === "disconnect" ||
+      env.OLX_CLIENT_ID ||
+      env.OLX_CLIENT_SECRET ||
+      env.OLX_REDIRECT_URI ||
+      env.OLX_VAULT_KEY
+    )
+      throw new OlxError("Remove OLX_ACCESS_TOKEN before using OAuth");
     return inspect(env, mode === "preview", fetch, mode === "orders");
-  const scope = sessionScope(config, env);
-  const dir = join(stateRoot, scope);
-  const journal = openJournal({ dir, scope });
+  }
+  const local = await openLocalVault(env, stateRoot);
   try {
-    const session = createSession({ env, config, journal });
-    if (mode === "login") return await login(session, env, dir);
+    const session = createSession({ env, config, vault: local.vault });
+    if (mode === "disconnect") {
+      await session.disconnect();
+      return { disconnected: true };
+    }
+    if (mode === "login")
+      return await login(
+        session,
+        env,
+        join(stateRoot, sessionScope(config, env)),
+      );
     return await inspect(
       { ...env, OLX_ACCESS_TOKEN: await session.accessToken() },
       mode === "preview",
@@ -68,6 +115,6 @@ export async function run(
       mode === "orders",
     );
   } finally {
-    journal.close();
+    await local.close();
   }
 }

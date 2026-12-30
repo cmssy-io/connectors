@@ -1,3 +1,4 @@
+import { transportFixture } from "./fixture.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { sample, mock, config, price } from "./fixture.js";
@@ -166,7 +167,8 @@ test("OAuth refresh stays on sandbox, GraphQL errors never expose raw payloads",
       errors: [{ message: "sensitive", extensions: { code: "FORBIDDEN" } }],
     });
   });
-  const api = seller(
+  const api = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "test", ALLEGRO_CLIENT_SECRET: "fixture" },
     store,
   ).api;
@@ -253,15 +255,18 @@ test("device grant posts the user-approved code, stores token and reads the sell
     assert.equal(options.headers.authorization, "Bearer access");
     return Response.json({ id: "123" });
   });
-  const client = seller(
+  const client = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "fixture", ALLEGRO_CLIENT_SECRET: "fixture" },
     store,
+    "123",
   );
-  await client.login();
+  await client.login(() => {});
   assert.equal((await client.api("/me")).id, "123");
   assert.deepEqual(urls, [
     "https://allegro.pl.allegrosandbox.pl/auth/oauth/device?client_id=fixture",
     "https://allegro.pl.allegrosandbox.pl/auth/oauth/token",
+    "https://api.allegro.pl.allegrosandbox.pl/me",
     "https://api.allegro.pl.allegrosandbox.pl/me",
   ]);
 });
@@ -540,7 +545,8 @@ test("quantity commands recover duplicate PUT by reading the same command", asyn
   const store = new Map([
     ["auth-test", { access: "test", until: Date.now() + 3600000 }],
   ]);
-  const { api } = seller(
+  const { api } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "test", ALLEGRO_CLIENT_SECRET: "test" },
     store,
   );
@@ -1265,4 +1271,136 @@ test("stockout tracks a previously active listing sold out by a buyer", async (t
     { stock: { available: 50 } },
     { action: "ACTIVATE" },
   ]);
+});
+
+test("Allegro rejects unscoped legacy grants and scopes a grant to the selected seller", async () => {
+  const env = {
+    ALLEGRO_CLIENT_ID: "shared",
+    ALLEGRO_CLIENT_SECRET: "fixture",
+    ALLEGRO_SELLER_ID: "42",
+    CMSSY_ACCOUNT_ID: "b".repeat(24),
+    CMSSY_WORKSPACE_ID: "a".repeat(24),
+    CMSSY_TOKEN:
+      "ci_" + "a".repeat(24) + "_" + "c".repeat(24) + "_" + "d".repeat(43),
+  };
+  assert.throws(
+    () => seller(env, new Map([["auth-shared", { access: "old" }]])),
+    /vault/i,
+  );
+  const scopes = [];
+  const vault = {
+    scope(key) {
+      scopes.push(key);
+      return { disconnect: async () => {} };
+    },
+  };
+  await seller(env, vault).disconnect();
+  await seller({ ...env, ALLEGRO_SELLER_ID: "43" }, vault).disconnect();
+  assert.deepEqual(scopes[0], {
+    workspaceId: env.CMSSY_WORKSPACE_ID,
+    integrationId: "c".repeat(24),
+    accountId: env.CMSSY_ACCOUNT_ID,
+    environment: "SANDBOX",
+    sellerId: "42",
+    marketplace: "allegro",
+    clientId: "shared",
+  });
+  assert.deepEqual(scopes[1], { ...scopes[0], sellerId: "43" });
+  assert.throws(
+    () => seller({ ...env, CMSSY_WORKSPACE_ID: "e".repeat(24) }, vault),
+    /workspace mismatch/,
+  );
+  assert.throws(
+    () => seller({ ...env, CMSSY_ACCOUNT_ID: "" }, vault),
+    /CMSSY_ACCOUNT_ID/,
+  );
+});
+
+test("encrypted grants stay isolated for two sellers and a disconnected seller cannot resume", async (t) => {
+  const { openSeller } = await import("../src/store.js");
+  const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+  const { randomBytes } = await import("node:crypto");
+  const { pathToFileURL } = await import("node:url");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "grant-"));
+  const env = {
+    ALLEGRO_CLIENT_ID: "shared",
+    ALLEGRO_CLIENT_SECRET: "fixture",
+    ALLEGRO_SELLER_ID: "42",
+    CMSSY_ACCOUNT_ID: "b".repeat(24),
+    CMSSY_WORKSPACE_ID: "a".repeat(24),
+    ALLEGRO_VAULT_KEY: randomBytes(32).toString("base64url"),
+    CMSSY_TOKEN:
+      "ci_" + "a".repeat(24) + "_" + "c".repeat(24) + "_" + "d".repeat(43),
+  };
+  const credentials = await openSeller(pathToFileURL(dir), env);
+  t.after(async () => {
+    await credentials.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const one = seller(env, credentials.vault);
+  const two = seller({ ...env, ALLEGRO_SELLER_ID: "43" }, credentials.vault);
+  let who = "42",
+    revoked = false,
+    rotations = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("device?client_id=shared"))
+      return Response.json({
+        interval: 0.001,
+        device_code: "temp",
+        verification_uri_complete: "https://allegro.pl.allegrosandbox.pl/pair",
+        expires_in: 30,
+      });
+    if (
+      url.endsWith("/token") &&
+      options.body.get("grant_type") === "refresh_token"
+    ) {
+      rotations++;
+      assert.equal(options.body.get("refresh_token"), "private-next-43");
+      if (rotations === 1)
+        throw new TypeError("fetch failed", {
+          cause: Object.assign(new Error(), { code: "ECONNREFUSED" }),
+        });
+      return Response.json(
+        { error: "invalid_grant", error_description: "private-next-43" },
+        { status: 400 },
+      );
+    }
+    if (url.endsWith("/token"))
+      return Response.json({
+        access_token: "private-bearer-" + who,
+        refresh_token: "private-next-" + who,
+        expires_in: 3600,
+      });
+    assert.ok(url.endsWith("/me"));
+    if (revoked) return Response.json({}, { status: 401 });
+    return Response.json({ id: options.headers.authorization.slice(-2) });
+  });
+  await one.login(() => {});
+  await assert.rejects(two.api("/me"), { code: "NOT_CONNECTED" });
+  await assert.rejects(
+    two.login(() => {}),
+    { code: "VERIFY_FAILED" },
+  );
+  who = "43";
+  await two.login(() => {});
+  assert.equal((await one.api("/me")).id, "42");
+  await one.disconnect();
+  await assert.rejects(one.api("/me"), { code: "NOT_CONNECTED" });
+  await assert.rejects(
+    one.request("PATCH", "/sale/product-offers/1", {}, { sellerId: "42" }),
+    { code: "SELLER_UNVERIFIED" },
+    "A write withheld during authorization must not stay SENDING",
+  );
+  assert.equal((await two.api("/me")).id, "43");
+  revoked = true;
+  await assert.rejects(two.api("/me"), { code: "REFRESH_NOT_SENT" });
+  await assert.rejects(two.api("/me"), { code: "REAUTH_REQUIRED" });
+  await assert.rejects(two.api("/me"), { code: "REAUTH_REQUIRED" });
+  assert.equal(rotations, 2, "Retry only when the connection was refused");
+  assert.doesNotMatch(
+    readFileSync(join(dir, "grants.sqlite"), "latin1"),
+    /private-(bearer|next)/,
+  );
 });

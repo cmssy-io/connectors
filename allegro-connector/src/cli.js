@@ -2,20 +2,34 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
-import { createStore } from "./store.js";
-import { seller, cmssy } from "./api.js";
+import { openSeller, createStore } from "./store.js";
+import { seller, cmssy, discoverSeller } from "./api.js";
 import { connect } from "./connector.js";
 
 process.umask(0o077);
 const root = new URL("../.state/", import.meta.url);
 fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 const store = createStore(root);
+let credentials;
+function interactiveLink() {
+  if (!process.stderr.isTTY)
+    throw Error("Device login requires an interactive terminal");
+  return (url) => process.stderr.write("Allegro Sandbox - " + url + "\n");
+}
+
 async function run() {
   const [cmd, id, line] = process.argv.slice(2);
   if (!cmd || cmd === "help")
-    return "login | whoami | list | check ID | import ID | events | sync | watch | refunds ID | returns ID | stock ID LINE | publish ID LINE";
-  const { api, login } = seller(process.env, store);
-  if (cmd === "login") await login();
+    return "discover | login | disconnect | whoami | list | check ID | import ID | events | sync | watch | refunds ID | returns ID | stock ID LINE | publish ID LINE";
+  if (cmd === "discover")
+    return { sellerId: await discoverSeller(process.env, interactiveLink()) };
+  credentials = await openSeller(root, process.env);
+  const { api, login, disconnect } = seller(process.env, credentials.vault);
+  if (cmd === "disconnect") {
+    await disconnect();
+    return { disconnected: true };
+  }
+  if (cmd === "login") await login(interactiveLink());
   if (["login", "whoami"].includes(cmd))
     return { sellerId: (await api("/me")).id };
   if (cmd === "list") {
@@ -115,7 +129,7 @@ try {
     }
   } else fs.mkdirSync(lock);
   try {
-    const result = await run();
+    const result = await run().finally(() => credentials?.close());
     if (result) console.log(JSON.stringify(result));
   } finally {
     if (process.platform === "darwin") fs.unlinkSync(lock);

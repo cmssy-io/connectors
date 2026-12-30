@@ -7,9 +7,10 @@ import { existsSync, readFileSync, rmSync, mkdtempSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { digest } from "../../channel-connector/src/config.mjs";
 import { openJournal, readConfig } from "../../channel-connector/src/index.mjs";
-import { run } from "../src/runtime.mjs";
-import { createSession, sessionScope } from "../src/session.mjs";
+import { openLocalVault, run } from "../src/runtime.mjs";
+import { createSession } from "../src/session.mjs";
 import { createPilot } from "../src/pilot.mjs";
 import { fixture, listing, orderId, profile, since } from "../src/fixture.mjs";
 
@@ -23,14 +24,6 @@ const base = {
   OLX_SELLER_ID: "42",
 };
 const TOKEN_URL = "https://www.olx.pl/api/open/oauth/token";
-const stateDir = (env) =>
-  fileURLToPath(
-    new URL(
-      "../.state/" + sessionScope(readConfig(env), env) + "/",
-      import.meta.url,
-    ),
-  );
-
 function network({ adverts = [] } = {}) {
   const calls = [];
   const grants = [];
@@ -105,13 +98,15 @@ test("run preview goes through global fetch and the real SDK without touching di
   });
   t.mock.method(globalThis, "fetch", net.handler);
   const env = { ...base, OLX_ACCESS_TOKEN: "static-olx-token" };
+  const root = mkdtempSync(join(tmpdir(), "olx-preview-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   await assert.rejects(run(env, "publish"), /Unknown OLX command/);
   assert.equal(
     net.calls.length,
     0,
     "An unknown command reached the network before being refused.",
   );
-  assert.deepEqual(await run(env, "preview"), {
+  assert.deepEqual(await run(env, "preview", root), {
     active: 2,
     skipped: 1,
     withoutFixedPrice: 1,
@@ -149,9 +144,9 @@ test("run preview goes through global fetch and the real SDK without touching di
     "Cmssy must receive only its integration key, once per check.",
   );
   assert.equal(
-    existsSync(stateDir(env)),
+    existsSync(join(root, "credentials.sqlite")),
     false,
-    "A run with a supplied access token opened the on-disk session journal.",
+    "A run with a supplied access token opened the credential store.",
   );
 });
 
@@ -164,15 +159,15 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
     OLX_VAULT_KEY: randomBytes(32).toString("base64url"),
   };
   const root = mkdtempSync(join(tmpdir(), "olx-session-"));
-  const dir = join(root, sessionScope(readConfig(env), env));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const seed = openJournal({ dir, scope: sessionScope(readConfig(env), env) });
+  const now = () => Date.now() - 7200000;
+  const seed = await openLocalVault(env, root, now);
   try {
     const session = createSession({
       env,
       config: readConfig(env),
-      journal: seed,
-      now: () => Date.now() - 7200000,
+      vault: seed.vault,
+      now,
       transport: async (url) =>
         String(url).endsWith("/users/me")
           ? Response.json({ id: 42 })
@@ -184,7 +179,7 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
             }),
     });
     const id = randomBytes(32).toString("hex");
-    const start = new URL(session.begin(id));
+    const start = new URL(await session.begin(id));
     await session.finish(
       id,
       new URLSearchParams({
@@ -193,7 +188,7 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
       }),
     );
   } finally {
-    seed.close();
+    await seed.close();
   }
   const net = network();
   t.mock.method(globalThis, "fetch", net.handler);
@@ -226,15 +221,65 @@ test("run refreshes an expired disk session once and later restarts reuse it", a
     ["Bearer access-rotated-1"],
     "OLX was called with the expired seed token or a token other than the rotated one.",
   );
-  assert.equal(
-    existsSync(join(dir, "journal.lock")),
-    false,
-    "run left the single-writer lock behind, which blocks the next process.",
-  );
   assert.doesNotMatch(
-    readFileSync(join(dir, "journal.jsonl"), "utf8"),
+    readFileSync(join(root, "credentials.sqlite"), "utf8"),
     /access-|refresh-|fixture-client-secret|fixture-code/,
-    "The session journal holds a plaintext credential.",
+    "The credential store holds a plaintext credential.",
+  );
+  const prior = net.calls.length;
+  assert.deepEqual(await run(env, "disconnect", root), { disconnected: true });
+  await assert.rejects(run(env, "doctor", root), { code: "NOT_CONNECTED" });
+  assert.equal(
+    net.calls.length,
+    prior,
+    "Disconnected sessions must not dispatch.",
+  );
+  assert.equal(net.grants.length, 1, "Disconnected sessions must not refresh.");
+});
+
+test("OAuth cannot be bypassed by a static token or the old local journal", async (t) => {
+  const net = network();
+  t.mock.method(globalThis, "fetch", net.handler);
+  const env = {
+    ...base,
+    OLX_CLIENT_ID: "123",
+    OLX_CLIENT_SECRET: "fixture-client-secret",
+    OLX_REDIRECT_URI: "https://qa.example.org/oauth/callback",
+    OLX_VAULT_KEY: randomBytes(32).toString("base64url"),
+  };
+  const root = mkdtempSync(join(tmpdir(), "olx-old-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = readConfig(env);
+  const scope = digest([
+    "olx-pl",
+    config.apiUrl,
+    config.workspaceId,
+    config.integrationId,
+    config.accountId,
+    env.OLX_SELLER_ID,
+    env.OLX_CLIENT_ID,
+    env.OLX_REDIRECT_URI,
+  ]);
+  const dir = join(root, scope);
+  const old = openJournal({ dir, scope });
+  old.put("tokens:" + scope, { data: "obsolete-session" });
+  old.close();
+  await assert.rejects(run(env, "doctor", root), { code: "NOT_CONNECTED" });
+  for (const mode of ["login", "disconnect", "doctor", "preview", "orders"]) {
+    await assert.rejects(
+      run({ ...env, OLX_ACCESS_TOKEN: "static-olx-token" }, mode, root),
+      /Remove OLX_ACCESS_TOKEN/,
+    );
+  }
+  assert.deepEqual(
+    net.calls,
+    [],
+    "Legacy credentials reached a seller endpoint.",
+  );
+  assert.deepEqual(net.grants, [], "Legacy grants must never be refreshed.");
+  assert.match(
+    readFileSync(join(dir, "journal.jsonl"), "utf8"),
+    /obsolete-session/,
   );
 });
 
@@ -392,6 +437,11 @@ test("the CLI exits 1 with a safe one-line reason and prints nothing to stdout",
   const valid = { ...base, OLX_ACCESS_TOKEN: "static-olx-token" };
   const cases = [
     ["publish", valid, "Unknown OLX command\n"],
+    [
+      "doctor",
+      { ...valid, OLX_CLIENT_SECRET: "fixture-private-app-secret" },
+      "Remove OLX_ACCESS_TOKEN before using OAuth\n",
+    ],
     [
       "doctor",
       { ...valid, CMSSY_TOKEN: "ci_private-but-malformed" },

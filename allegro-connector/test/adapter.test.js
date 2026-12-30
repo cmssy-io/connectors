@@ -1,3 +1,4 @@
+import { transportFixture } from "./fixture.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { seller } from "../src/api.js";
@@ -244,7 +245,8 @@ test("sandbox request returns the raw outcome and never replays a write", async 
       },
     );
   });
-  const { request, api } = seller(
+  const { request, api } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "client", ALLEGRO_CLIENT_SECRET: "hidden" },
     store,
   );
@@ -337,7 +339,8 @@ test("a write leaves only with the token GET /me answered for", async (t) => {
       ? Response.json({ id: owner[bearer] })
       : Response.json({ id: "9001" }, { status: 201 });
   });
-  const { request } = seller(
+  const { request } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "client", ALLEGRO_CLIENT_SECRET: "hidden" },
     store,
   );
@@ -1211,7 +1214,8 @@ test("seller lookup distinguishes HTTP errors, invalid identity and account mism
 
 test("a refreshed token hitting the seller rate limit refuses only a fresh write", async (t) => {
   const calls = [];
-  const { request } = seller(
+  const { request } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "client", ALLEGRO_CLIENT_SECRET: "hidden" },
     new Map([
       [
@@ -1677,7 +1681,8 @@ test("the transport rechecks the deadline after seller verification", async (t) 
     return Response.json({ id: SELLER });
   });
   let access = "first-bearer";
-  const { request } = seller(
+  const { request } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "client", ALLEGRO_CLIENT_SECRET: "hidden" },
     { get: () => ({ access, refresh: "refresh", until: now + 3600000 }) },
   );
@@ -1710,14 +1715,15 @@ test("a second login on a shared transport cannot redirect another adapter", asy
       id: init.headers.authorization.endsWith("first") ? SELLER : "43",
     });
   });
-  const { request } = seller(
+  const { request } = transportFixture(
+    seller,
     { ALLEGRO_CLIENT_ID: "client", ALLEGRO_CLIENT_SECRET: "hidden" },
     store,
   );
   login("first");
   await request("GET", "/me");
   login("second");
-  await request("GET", "/me");
+  await assert.rejects(request("GET", "/me"), { code: "SELLER_UNVERIFIED" });
   const opt = { sellerId: SELLER };
   await assert.rejects(request("POST", "/sale/product-offers", {}, opt), {
     code: "SELLER_UNVERIFIED",

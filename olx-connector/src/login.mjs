@@ -53,8 +53,16 @@ export function loginServer(session, redirect, done, now = Date.now) {
       return reject();
     if (ticket && target.href === start) {
       ticket = null;
-      expected = random();
-      const location = session.begin(expected);
+      const id = random();
+      let location;
+      try {
+        location = await session.begin(id);
+      } catch {
+        expire();
+        return reject();
+      }
+      if (settled || now() >= expires) return reject();
+      expected = id;
       return res
         .writeHead(302, {
           ...headers,
@@ -77,7 +85,7 @@ export function loginServer(session, redirect, done, now = Date.now) {
       cookies[0] !== cookie + "=" + expected
     )
       return reject();
-    // Once accepted, the bounded exchange owns completion and the journal lock.
+    // Once accepted, the bounded exchange owns completion and the credential store.
     settled = true;
     const id = expected;
     expected = null;

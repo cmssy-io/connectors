@@ -1,6 +1,6 @@
 # OLX Polska i Cmssy
 
-Konektor działa jako osobny proces Node.js 22.12+ obok [channel-connector](../channel-connector). Kod Cmssy pozostaje bez zmian. Przed akceptacją aplikacji przez OLX można przeprowadzić pełną symulację poniżej. Publiczny klient Partner API udostępnia tylko odczyt. Wysyłanie ofert i zapisywanie sprzedaży pozostają odłączone od prawdziwych kont.
+Konektor działa jako osobny proces Node.js 22.13+ obok [channel-connector](../channel-connector). Kod Cmssy pozostaje bez zmian. Przed akceptacją aplikacji przez OLX można przeprowadzić pełną symulację poniżej. Publiczny klient Partner API udostępnia tylko odczyt. Wysyłanie ofert i zapisywanie sprzedaży pozostają odłączone od prawdziwych kont.
 
 ## Pierwsze uruchomienie
 
@@ -30,7 +30,7 @@ npm run contract < /path/to/cmssy/apps/backend/schema.graphql
 [Rejestracja i dostęp](https://developer.olx.pl/docs/getting-access-to-api) · [Autoryzacja](https://developer.olx.pl/docs/authorization-in-api) · [Partner API](https://developer.olx.pl/api/doc) · [Zmiany statusów](https://developer.olx.pl/docs/status-synchronization) · [Testowanie](https://developer.olx.pl/docs/faq)
 
 1. Użyj dedykowanego sprzedawcy i izolowanego workspace’u. Przypisz do integracji konto marketplace `olx` z numerem sprzedawcy. Integracja i klucz potrzebują `sales:import` do sprawdzenia powiązania i `listings:read` do odczytu kontraktu. Wybierz zaufany administracyjny adres GraphQL. Ustaw CMSSY_API_URL, CMSSY_ACCOUNT_ID (wewnętrzne ID konta), CMSSY_TOKEN i OLX_SELLER_ID (ID z users/me). Korzystaj z menedżera sekretów lub prywatnego pliku .env z prawami 600.
-2. Jeśli masz już token użytkownika, ustaw OLX_ACCESS_TOKEN. Ma pierwszeństwo i nie jest odświeżany. W przeciwnym razie pozostaw pole puste i skonfiguruj OAuth poniżej.
+2. Do lokalnego podglądu możesz podać sam OLX_ACCESS_TOKEN. Konektor sprawdzi sprzedawcę przy każdym uruchomieniu, bez zapisu i odświeżania tokenu. Łączenie tego trybu z konfiguracją OAuth jest błędem. Dla OAuth usuń OLX_ACCESS_TOKEN i wykonaj kroki poniżej.
 3. Po akceptacji sprawdź sprzedawcę i przypisanie przez `npm run doctor`. Następnie `npm run preview` porówna dwa odczyty katalogu i pokaże do 10 ID z cenami. Przesunięcie pozycji podczas paginacji może zmienić wynik. Przy niezgodności odczytów podgląd zgłasza błąd. Skan jest ograniczony do 20 000 ogłoszeń i 401 stron.
 4. Ustaw OLX_SINCE na czas ISO 8601 ze strefą sprzed rozpoczęcia synchronizacji. `npm run orders` pokazuje liczniki statusów z pierwszej strony zmian. Nie wypisuje danych kupujących. Wynik hasMore oznacza, że istnieją kolejne strony. Ten podgląd nie aktualizuje kursora właściwej synchronizacji.
 
@@ -41,7 +41,13 @@ Serwer logowania działa lokalnie i wymaga kontrolowanego wejścia HTTPS. Statyc
 1. Skonfiguruj HTTPS na własnym hoście. Przekaż wyłącznie /oauth/start i /oauth/callback do lokalnego 127.0.0.1 na porcie OLX_LOGIN_PORT (domyślnie 4099). Wyłącz cache, logi parametrów zapytań i nagłówków autoryzacji oraz zewnętrzne skrypty dla obu tras. Nie udostępniaj katalogu projektu ani .state.
 2. W portalu OLX i OLX_REDIRECT_URI ustaw ten sam publiczny adres HTTPS zakończony /oauth/callback. Ustaw OLX_CLIENT_ID i OLX_CLIENT_SECRET. OLX wymaga zakresu `v2 read write`. Przechowuj token jak klucz z dostępem do zapisu, nawet gdy używasz tylko podglądu. W OLX_VAULT_KEY umieść odrębny losowy klucz 32 bajtów w formacie base64url bez dopełnienia. Zachowaj go poza dziennikiem.
 3. Uruchom `npm run login`. Otwórz jednorazowy adres z pliku wskazanego przez proces w tej samej przeglądarce, w której dokończysz zgodę. Link jest ważny 5 minut. W razie przerwania usuń wygasły plik start-url dopiero po upewnieniu się, że proces już nie działa.
-4. Tokeny są szyfrowane AES-256-GCM. Kontekst obejmuje serwer, workspace, integrację, konto, sprzedawcę, aplikację i adres powrotu. Po odpowiedzi 429 ponów później. Po utracie odpowiedzi podczas odświeżania zaloguj się ponownie. Nie powtarzaj w ciemno użytego tokenu odświeżania.
+4. `npm run disconnect` usuwa lokalny dostęp do wybranej sesji i blokuje spóźnione odpowiedzi. Zachowaj konfigurację instalacji do czasu rozłączenia. Oddzielnie odwołaj zgodę u dostawcy. Po błędzie DNS lub odmowie połączenia można ponowić próbę. Jeśli odświeżanie zakończy się niejednoznacznie (także po HTTP 429), ponownie użyj `npm run login`. Nie przywracaj wcześniejszego tokenu z kopii.
+
+### Migracja sesji OAuth
+
+Zatrzymaj wszystkie procesy korzystające ze starego dziennika. Odwołaj stare uprawnienia w OLX. Zachowaj identyfikatory instalacji i zarejestrowany adres powrotu. Ustaw nowy, prywatny OLX_VAULT_KEY. Zaloguj się od nowa i sprawdź wynik przez `npm run doctor`. Stare pliki `.state/<skrót>/journal.jsonl` nie są importowane ani usuwane automatycznie. Usuń wycofane dane logowania i ich kopie zgodnie z polityką retencji. Zachowaj oddzielne dzienniki operacji.
+
+Lokalne sesje trafiają do `.state/credentials.sqlite`. Chroń katalog prawami 700 i wyklucz go z eksportu stanu. Magazyn rozdziela sesje według workspace’u, integracji, konta Cmssy, sprzedawcy, aplikacji, serwera Cmssy i adresu powrotu. Obsługiwane są wyłącznie `olx-pl` i `PRODUCTION`. Przed zmianą powiązania rozłącz starą sesję. Po zmianie autoryzuj nową. Host używający `createSession` przekazuje własny [magazyn](../credentials/) i dane klienta z menedżera sekretów. Nie przekazuj kluczy do Cmssy ani do przeglądarki.
 
 ## Granice pilota
 
