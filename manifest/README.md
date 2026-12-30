@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { validateManifest, planUpgrade } from "./index.mjs";
 
 const manifest = validateManifest(JSON.parse(readFileSync("./examples/catalog.json", "utf8")));
-const binding = { workspaceId: "qa", integrationId: "export", accountId: "seller", assignmentRevision: 1 };
+const binding = { workspaceId: "qa", integrationId: "export", accountId: "seller", assignmentRevision: 1, approvalRevision: 0 };
 console.log(planUpgrade(null, manifest, binding).requiresConsent); // ["READ_PRODUCTS"]
 ```
 
@@ -23,6 +23,7 @@ Supply plain JSON, never import an adapter to inspect its manifest. Bound the do
 
 Pass a trusted binding from Cmssy and the last approved snapshot `{ manifest, fingerprint }` from that binding's store, or null on first install. A fingerprint identifies a normalized permission plan. It is public and carries no proof of approval.
 
-1. Show the candidate operations, grants, subscriptions and recipients. Treat only `retained` as previously approved. Removed operations drop immediately. A changed operation stays on its previous approved definition pending consent. If the candidate cannot enforce that subset, keep the old release with any revocations applied.
-2. On explicit approval, recompute the plan against the current assignment and compare its fingerprint with the one displayed. Reject stale approvals. Save the exact approved snapshot atomically. Persist reductions too so reinstatement requires consent. Never save a rejected expansion.
-3. At every dispatch and retry, check the installed build, current workspace, integration, seller assignment, approved operation and live grants. Reject revoked access, including for queued work. Installation storage and execution enforcement belong to the host. This package only validates and plans.
+1. Apply removals immediately, even when additions are declined. Keep the prior release with revoked operations and recipients removed. For a mixed recipient change, keep only the intersection on the old operation. Drop a watch with no remaining recipient. Recalculate the reduced snapshot via `planUpgrade(null, reduced, binding).fingerprint` or clear it if empty. Use a conditional save as below. Keep the previous definition for other unapproved changes.
+2. Reload the baseline. Display the connector identity, release, account, auth, credential reference, config definitions, operation versions, grants, subscriptions and recipients. Only `retained` is covered for the candidate. Keep the prior release if the candidate cannot isolate unapproved changes.
+3. On explicit approval, recompute the plan against the current assignment and compare its reviewFingerprint with the one displayed. Reject stale approvals. Save the approved manifest and its fingerprint atomically only if assignmentRevision and approvalRevision still match the displayed revisions. Increment approvalRevision on every change including clearing the snapshot. Restart review on a conflict. Persist reductions too so reinstatement requires consent. Never save a rejected expansion.
+4. At every dispatch and retry, check the installed build, current workspace, integration, seller assignment, approved operation and live grants. Reject revoked access, including for queued work. Installation storage and execution enforcement belong to the host. This package only validates and plans.

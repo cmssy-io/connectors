@@ -17,6 +17,8 @@ function normalize(manifest, binding) {
   const ids = [workspaceId, integrationId, accountId];
   if (
     !ids.every((id) => typeof id === "string" && id.trim().length > 0) ||
+    !Number.isSafeInteger(binding.approvalRevision) ||
+    binding.approvalRevision < 0 ||
     !Number.isSafeInteger(assignmentRevision) ||
     assignmentRevision < 0
   )
@@ -64,5 +66,9 @@ export function planUpgrade(approved, candidate, binding) {
       op.subscriptions.every((s) => old.subscriptions.includes(s));
     (covered ? retained : requiresConsent).push(op.operation);
   }
-  return { fingerprint: next.fingerprint, retained, requiresConsent };
+  // Include the baseline, even if a revocation was followed by a re-grant (ABA).
+  const reviewFingerprint = createHash("sha256")
+    .update(JSON.stringify([binding.approvalRevision, previous?.fingerprint, next.fingerprint]))
+    .digest("hex");
+  return { fingerprint: next.fingerprint, reviewFingerprint, retained, requiresConsent };
 }
