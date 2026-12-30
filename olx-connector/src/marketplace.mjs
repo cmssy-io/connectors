@@ -121,16 +121,16 @@ export function createMarketplace({
         preservedQuantity = readManaged(row, link).quantity;
         requireAction(preservedQuantity !== null);
       }
+      if (action.type === "QUANTITY" && action.quantity > 0) {
+        const remaining = await available(link.sku);
+        requireAction(
+          Number.isSafeInteger(remaining) && action.quantity <= remaining,
+        );
+      }
       // The order sweep or operator decision can take time. Re-read before the PUT.
       const last = await detail(link.id);
       if (digest(last) !== digest(row))
         throw new OlxError("OLX changed during preparation");
-    }
-    if (action.type === "QUANTITY" && action.quantity > 0) {
-      const remaining = await available(link.sku);
-      requireAction(
-        Number.isSafeInteger(remaining) && action.quantity <= remaining,
-      );
     }
     if (
       action.type === "CREATE" ||

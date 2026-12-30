@@ -691,12 +691,15 @@ export function createConnector({
         !document.lines?.length ||
         document.lines.some((line) => line.offer?.namespace !== identity.namespace))
       throw new Error("Sale identity does not match the marketplace");
-    await verifyAccount(document);
     const key = keyOf("sale", saleId);
     const sent = digest(document);
     const known = journal.get(key);
-    if (known && known.state !== "REFUSED" && known.sent !== sent)
+    if (known && known.state !== "REFUSED" && known.sent !== sent) {
+      // Recheck the assignment without submitting a document known to conflict.
+      await verifyAccount();
       throw new SaleChangedError("The sale changed on the marketplace after its import began");
+    }
+    await verifyAccount(document);
     if (known?.state === "DONE") return known.sale;
     let imported =
       ["SENDING", "WAITING"].includes(known?.state)

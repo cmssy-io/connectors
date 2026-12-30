@@ -544,6 +544,15 @@ test("a changed checkout goes to review without losing the next order", async (t
     ...structuredClone(row),
     id: "501c2baf-af64-4dfb-b1b4-24d16e410066",
   };
+  const check = w.cmssy.sales.check;
+  w.cmssy.sales.check = async (document) => {
+    if (document.saleId === orderId)
+      throw Object.assign(
+        new Error("Already imported with different content"),
+        { code: "CONFLICT" },
+      );
+    return check(document);
+  };
   row.items[0].price.value += 1;
   row.cost.total += 2;
   row.updated_at = w.clock().toISOString();
@@ -565,4 +574,49 @@ test("numeric feed ids remain exact strings through order import", async (t) => 
   w.sales.set(id, { ...row, id });
   assert.equal((await w.worker.orders(since)).review, 0);
   assert.equal(w.journal.get("order:" + id).stage, "IMPORTED");
+});
+
+test("seller stock is rechecked after the availability lookup", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  const worker = createPilot({
+    ...w,
+    profile,
+    available: async () => {
+      w.buy();
+      return 5;
+    },
+    policy: {},
+    approveIncrease: () => false,
+  });
+  await worker.orders(since);
+  const seen = await worker.marketplace.offer("500");
+  await assert.rejects(
+    worker.marketplace.apply("during-check", {
+      type: "QUANTITY",
+      offerId: "500",
+      ifVersion: seen.version,
+      quantity: 4,
+    }),
+    /changed during preparation/,
+  );
+  assert.equal(w.rows.get("500").quantity, 3);
+  assert.equal(w.writes.length, 1);
+});
+
+test("operator actions use the same order identity as the feed", async (t) => {
+  const w = setup(t);
+  await w.publish();
+  w.buy();
+  const external = orderId.toUpperCase();
+  const sale = w.sales.get(orderId);
+  sale.status = "CANCELLED";
+  await w.worker.orders(since);
+  assert.equal((await w.worker.retryOrder(external)).stage, "REVIEW");
+  await w.worker.acknowledgeCancellation(external, sale.updated_at);
+  assert.equal(w.journal.get("order:" + orderId).stage, "ACKNOWLEDGED");
+  sale.status = "ACCEPTED";
+  sale.updated_at = w.clock().toISOString();
+  assert.equal((await w.worker.connector.importSale(external)).saleId, orderId);
+  assert.equal(w.operator.onHand(listing.sku), 3);
 });

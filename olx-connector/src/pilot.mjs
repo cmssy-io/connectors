@@ -139,7 +139,8 @@ export function createPilot({
     const commands = await engine.sync();
     return { sales, changes, commands, paused: false };
   }
-  async function retryOrder(retryId) {
+  async function retryOrder(id) {
+    const retryId = id.toLowerCase();
     reconciledAt = null;
     return syncOrders({
       partner,
@@ -150,7 +151,8 @@ export function createPilot({
       importSnapshot,
     });
   }
-  async function acknowledgeCancellation(id, updatedAt) {
+  async function acknowledgeCancellation(rawId, updatedAt) {
+    const id = rawId.toLowerCase();
     reconciledAt = null;
     const key = "order:" + id;
     const previous = journal.get(key);
@@ -188,7 +190,7 @@ export function createPilot({
   return {
     connector: {
       observeStock: serialize(observer.observeStock),
-      importSale: serialize(engine.importSale),
+      importSale: serialize((id) => engine.importSale(id.toLowerCase())),
       refreshDecision: serialize(engine.refreshDecision),
     },
     acknowledgeCancellation: serialize(acknowledgeCancellation),
