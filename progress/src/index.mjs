@@ -1,6 +1,7 @@
 export {
   BLOCK_REASONS,
   ENVIRONMENTS,
+  MAX_LEASE_TTL_MS,
   MODES,
   OUTCOMES,
   PATTERNS,
@@ -8,7 +9,9 @@ export {
   SNAPSHOT_FORMAT,
   SNAPSHOT_VERSION,
   blockOf,
+  claimOf,
   commitOf,
+  fenceOf,
   intentOf,
   newHead,
   openSnapshot,

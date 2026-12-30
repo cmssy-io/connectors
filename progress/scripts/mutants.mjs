@@ -36,6 +36,22 @@ const MUTANTS = [
   ["restore into an empty store", "src/mongo.mjs", "for (const collection of [meta, heads, receipts, mappings])\n            if (await collection.countDocuments({}, { session, limit: 1 })) notEmpty();", ""],
   ["storage whitelist", "src/mongo.mjs", "additionalProperties: false", "additionalProperties: true"],
   ["unique remote mapping", "src/mongo.mjs", "{ k: 1, remoteId: 1 }, { unique: true }", "{ k: 1, remoteId: 1 }, {}"],
+  ["stale lease generation", "src/contract.mjs", "lease.generation !== fence.generation || ", ""],
+  ["lease epoch", "src/contract.mjs", "lease.epoch !== fence.epoch || ", ""],
+  ["fence bound to the scope environment", "src/contract.mjs", "if (fence.resource.environment !== scope.environment)", "if (false)"],
+  ["bounded ttl", "src/contract.mjs", "value >= 1 && value <= MAX_LEASE_TTL_MS", "value >= 1"],
+  ["claim of a live lease", "src/mongo.mjs", "{ _id: key, $expr: { $not: [LIVE.$expr] } }", "{ _id: key }"],
+  ["expired lease on write", "src/mongo.mjs", "{ ...holder(fence), ...LIVE }, { $inc", "{ ...holder(fence) }, { $inc"],
+  ["lease held inside the transaction", "src/mongo.mjs", "{ $inc: { writes: 1 } }, { session }", "{ $inc: { writes: 1 } }, {}"],
+  ["unfenced write under requireLease", "src/mongo.mjs", "if (!guard) unfenced();", ""],
+  ["intent attributed to its lease", "src/mongo.mjs", "if (guard) await intents.insertOne(", "if (false) await intents.insertOne("],
+  ["inherited intent blocks dispatch", "src/mongo.mjs", "await inherited(session);\n          if (plan.created)", "if (plan.created)"],
+  ["inherited intent blocks progress", "src/mongo.mjs", "if (progressMoved(current, next)) await inherited(session);", ""],
+  ["pending upgrade guard", "src/mongo.mjs", "if (missing.length) fail(", "if (false) fail("],
+  ["guarded retry resource", "src/mongo.mjs", 'guard && existing?.status === "PENDING" &&', "false &&"],
+  ["guarded outcome resource", "src/mongo.mjs", "if (guard) filter.r = { $in: guard.blockers };", ""],
+  ["restore drops leases", "src/mongo.mjs", "await leases.deleteMany({}, { session });", ""],
+  ["restored intents block", "src/mongo.mjs", 'row.receipts.filter((entry) => entry.status === "PENDING")', "row.receipts.filter(() => false)"],
 ];
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,7 +67,7 @@ function run(label, file, from, to) {
     if (source.split(from).length !== 2) return { label, verdict: "STALE", detail: "pattern must match exactly once" };
     fs.writeFileSync(join(dir, file), source.replace(from, () => to));
   }
-  const { stdout, stderr } = spawnSync(process.execPath, ["--test", "--test-reporter=spec", "test/mongo.test.mjs", "test/mongo-fixes.test.mjs"], { cwd: dir, encoding: "utf8" });
+  const { stdout, stderr } = spawnSync(process.execPath, ["--test", "--test-reporter=spec", "test/mongo.test.mjs", "test/mongo-fixes.test.mjs", "test/mongo-lease.test.mjs"], { cwd: dir, encoding: "utf8" });
   const pass = count(stdout, "pass");
   const failed = count(stdout, "fail");
   // A run that crashed before reporting counts is not a kill.

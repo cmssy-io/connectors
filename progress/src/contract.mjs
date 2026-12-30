@@ -7,6 +7,7 @@ export const MODES = ["ACTIVE", "BLOCKED"];
 export const BLOCK_REASONS = ["RESTORED", "TRANSFER", "OPERATOR"];
 export const OUTCOMES = ["SUCCEEDED", "FAILED"];
 export const MAX_INT = 2147483647;
+export const MAX_LEASE_TTL_MS = 3600000;
 export const PATTERNS = {
   id: /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/,
   cursor: /^[A-Za-z0-9_.:=+\/-]{1,256}$/,
@@ -100,6 +101,11 @@ const STATE = {
   cycle: nullable(cycle),
 };
 const MAPPING = { localId: id, remoteId: id };
+// One external object. No installation or stream in it: every installation of one seller meets on the same lease.
+const RESOURCE = { marketplace: id, environment: oneOf(ENVIRONMENTS), sellerId: id, kind: id, resourceId: id };
+const ttl = (value) => Number.isInteger(value) && value >= 1 && value <= MAX_LEASE_TTL_MS;
+const CLAIM = { resource: shape(RESOURCE), owner: id, ttlMs: ttl };
+const FENCE = { resource: shape(RESOURCE), owner: id, generation: (value) => int(value) && value >= 1, epoch: generation, expiresAt: Number.isSafeInteger };
 const PARTITION = {
   scope: shape(SCOPE),
   ...STATE,
@@ -118,6 +124,42 @@ const distinct = (values) => new Set(values).size === values.length;
 const keyOf = (scope) => JSON.stringify(Object.values(scope));
 const ordered = (rows, field) =>
   [...rows].sort((a, b) => (field(a) < field(b) ? -1 : field(a) > field(b) ? 1 : 0));
+
+// A restored intent has lost its resource, so it stands for every resource of its environment.
+export const unattributedKey = (environment) => JSON.stringify([environment]);
+const resourceOf = (input) => {
+  const resource = pick(input, RESOURCE);
+  return { resource, key: keyOf(resource), blockers: [keyOf(resource), unattributedKey(resource.environment)] };
+};
+
+export const ttlOf = (value) => (ttl(value) ? value : fail("INVALID", "ttlMs is missing or malformed"));
+
+export function claimOf(input) {
+  const { resource, owner, ttlMs } = check("claim", input, CLAIM);
+  return { ...resourceOf(resource), owner, ttlMs };
+}
+
+export function fenceOf(input) {
+  const { resource, owner, generation, epoch } = check("fence", input, FENCE);
+  return { ...resourceOf(resource), owner, generation, epoch };
+}
+
+// A lease of one environment never guards a partition of another.
+export function guardOf(scope, input) {
+  const fence = fenceOf(input);
+  if (fence.resource.environment !== scope.environment) fail("INVALID", "fence and scope name different environments");
+  return fence;
+}
+
+// Invariant: only the current generation of the current epoch writes, and only while the store clock says it is live.
+export function checkLease(lease, fence, live) {
+  if (!lease || lease.epoch !== fence.epoch || lease.generation !== fence.generation || lease.owner !== fence.owner)
+    fail("LEASE_LOST", "the lease moved to another generation");
+  if (!live) fail("LEASE_EXPIRED", "the lease expired, claim it again");
+}
+
+export const scopeOfKey = (key) => scopeOf(Object.fromEntries(Object.keys(SCOPE).map((name, at) => [name, JSON.parse(key)[at]]))).scope;
+export const progressMoved = (head, next) => next.cursor !== head.cursor || JSON.stringify(next.cycle) !== JSON.stringify(head.cycle);
 
 export const validId = (name, value) => (id(value) ? value : fail("INVALID", `${name} is missing or malformed`));
 
@@ -209,7 +251,7 @@ export function planCommit(head, change) {
   const cursor = change.cursor ?? head.cursor;
   const cycle = change.cycle === undefined ? head.cycle : change.cycle;
   const before = head.cycle;
-  if (cursor !== head.cursor || JSON.stringify(cycle) !== JSON.stringify(before)) {
+  if (progressMoved(head, { cursor, cycle })) {
     if (head.mode === "BLOCKED") fail("BLOCKED", "progress is blocked until the partition is verified");
     if (pending) fail("UNRESOLVED", "progress cannot advance over unresolved operations");
     if (cycle && before && cycle.digest === before.digest && (cycle.total !== before.total || cycle.offset < before.offset))

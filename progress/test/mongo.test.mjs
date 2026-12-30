@@ -37,7 +37,7 @@ describe("mongodb storage", () => {
     await openMongoProgressStore({ client, dbName });
     const db = client.db(dbName);
     const names = (await db.listCollections({}, { nameOnly: true }).toArray()).map((entry) => entry.name).sort();
-    assert.deepEqual(names, ["progress_heads", "progress_mappings", "progress_meta", "progress_receipts"], "The store must own exactly these collections; a new one needs its own validator and a place in the snapshot.");
+    assert.deepEqual(names, ["progress_heads", "progress_lease_intents", "progress_leases", "progress_mappings", "progress_meta", "progress_receipts"], "The store must own exactly these collections; a new one needs its own validator and a snapshot decision (leases are left out of the snapshot on purpose).");
     const valid = {
       progress_meta: { _id: "store", version: 1, origin: "FRESH", restoreId: null, snapshotDigest: null },
       progress_heads: head,
