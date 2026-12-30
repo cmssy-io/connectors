@@ -27,6 +27,6 @@ npm test
 
 [OLX setup and browser tests](./olx-connector/README.md) cover the separate OAuth callback and the limits of the simulation. Keep credentials and journals outside version control.
 
-The [original Allegro example](https://github.com/cmssy-io/examples/tree/main/allegro-connector) stays runnable for existing guide links. Use this repository for new work.
+Moving an existing Allegro worker? Follow the [migration steps](./allegro-connector/README.md#moving-an-existing-installation) to preserve its state.
 
 The shared engine originated in [cmssy-io/examples](https://github.com/cmssy-io/examples/tree/0fd877d37a1451a22a0ce1538a4ee6d4d9b4bf5d/channel-connector). See [LICENSE](./LICENSE).
