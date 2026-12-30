@@ -31,7 +31,9 @@ test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 1
 echo 'Unapproved build refused'
 cleanup
 for slot in QA_CURRENT QA_PREVIOUS; do
-  id=$(run -d -e "$slot=$digest")
+  other=QA_PREVIOUS
+  if [ "$slot" = QA_PREVIOUS ]; then other=QA_CURRENT; fi
+  id=$(run -d -e "$slot=$digest" -e "$other=unapproved")
   await_log '"type":"ack"'
   docker stop -t 10 "$id" >/dev/null
   test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0
