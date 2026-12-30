@@ -21,7 +21,13 @@ await_log() {
 }
 id=$(run -d -e QA_CURRENT=unapproved)
 await_log '^Unapproved QA build$'
-test "$(docker inspect -f '{{.State.Status}}:{{.State.ExitCode}}' "$id")" = exited:1
+i=0
+until [ "$(docker inspect -f '{{.State.Status}}' "$id")" = exited ]; do
+  i=$((i+1))
+  if [ "$i" -gt 10 ]; then exit 1; fi
+  sleep 1
+done
+test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 1
 echo 'Unapproved build refused'
 cleanup
 for slot in QA_CURRENT QA_PREVIOUS; do
