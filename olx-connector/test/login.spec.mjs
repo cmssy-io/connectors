@@ -2,6 +2,10 @@
 import { test, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openLocalVault } from "../src/runtime.mjs";
 import { loginServer } from "../src/login.mjs";
 import { createSession } from "../src/session.mjs";
 
@@ -19,7 +23,8 @@ for (const accept of [true, false]) {
       };
       let requests = 0,
         completed;
-      const data = new Map();
+      const dir = mkdtempSync(join(tmpdir(), "olx-consent-"));
+      const local = await openLocalVault(env, dir);
       const session = createSession({
         env,
         config: {
@@ -28,7 +33,7 @@ for (const accept of [true, false]) {
           integrationId: "i",
           accountId: "a",
         },
-        journal: { get: (k) => data.get(k), put: (k, v) => data.set(k, v) },
+        vault: local.vault,
         transport: async (url, init) => {
           requests++;
           if (url.endsWith("/users/me")) return Response.json({ id: 42 });
@@ -117,6 +122,8 @@ for (const accept of [true, false]) {
         expect(visited).toEqual([origin, "https://www.olx.pl", origin]);
       } finally {
         server.close();
+        await local.close();
+        rmSync(dir, { recursive: true, force: true });
       }
     },
   );

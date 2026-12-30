@@ -59,3 +59,41 @@ export function mock(f, events = []) {
   };
   return { api, offer, refunds };
 }
+
+// Small transport double to exercise provider responses independently of disk.
+export function transportFixture(seller, env, store, sellerId = "42") {
+  const name = "auth-" + env.ALLEGRO_CLIENT_ID;
+  const save = ({ accessToken, refreshToken, expiresAt }) => {
+    store.set(name, {
+      access: accessToken,
+      refresh: refreshToken,
+      until: expiresAt,
+    });
+    return accessToken;
+  };
+  return seller(
+    {
+      ...env,
+      ALLEGRO_SELLER_ID: sellerId,
+      CMSSY_ACCOUNT_ID: "b".repeat(24),
+      CMSSY_WORKSPACE_ID: "a".repeat(24),
+      CMSSY_TOKEN:
+        "ci_" + "a".repeat(24) + "_" + "c".repeat(24) + "_" + "d".repeat(43),
+    },
+    {
+      scope: () => ({
+        status: async () => ({revision: 0}),
+        async authorize(pair, verify) {
+          await verify(pair.accessToken);
+          save(pair);
+        },
+        async accessToken({ force, refresh }) {
+          const t = store.get(name);
+          return !force && t.until > Date.now() + 60000
+            ? t.access
+            : save(await refresh(t.refresh));
+        },
+      }),
+    },
+  );
+}

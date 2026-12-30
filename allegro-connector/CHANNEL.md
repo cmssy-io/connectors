@@ -6,19 +6,19 @@ The opt-in adapter uses the [channel engine](../channel-connector/README.md). It
 2. Assign one integration to the sales account for `allegro` and the numeric seller ID as a string. Use namespace `offers`. Grant the listing and sales scopes in the channel README and listing read access. Set `CMSSY_API_URL`, `CMSSY_TOKEN`, `CMSSY_ACCOUNT_ID`, `ALLEGRO_SELLER_ID`, the Device Flow credentials and verified VAT settings. A local GraphQL endpoint works. Public API availability is a separate check.
 3. Copy the shape of `profile()` in [the adapter tests](test/adapter.test.js) into a private `.state/profile.json`. Replace the fixture IDs and offer template with your own Sandbox product, category, parameters, shipping rates, producer details where required and location. Match the schema version. Use a unique title prefix and an explicit initial quantity safe for this isolated test. Each imported offer needs its ID and exact `external.id` marker. The SKU identifies the product across offers. The adapter generates a separate marker per publication. Keep the journal and profile together across restarts. The journal pins the seller, product and SKU and allows up to 50 distinct create keys, including unresolved attempts.
 
-Save this as a local module beside this guide. Run with Node 22.12+ from this directory using your private environment. It checks access without sending listing commands.
+Save this as a local module beside this guide. Run with Node 22.13+ from this directory using your private environment. It checks access without sending listing commands.
 
 ```js
 import { readFileSync } from "node:fs";
 import { seller } from "./src/api.js";
-import { createStore } from "./src/store.js";
+import { openSeller } from "./src/store.js";
 import { createAllegroMarketplace } from "./src/channel.js";
 import { createConnector, connectCmssy, openJournal, readConfig } from "../channel-connector/src/index.mjs";
 
 const config = readConfig(process.env);
 const cmssy = await connectCmssy(config);
-const store = createStore(new URL("./.state/", import.meta.url));
-const { request } = seller(process.env, store);
+const credentials = await openSeller(new URL("./.state/", import.meta.url), process.env);
+const { request } = seller(process.env, credentials.vault);
 const profile = JSON.parse(readFileSync(".state/profile.json", "utf8"));
 const journal = openJournal({ dir: ".state/" + config.scope, scope: config.scope });
 try {
@@ -42,6 +42,7 @@ try {
   // Put the individual test steps below here, inside this try block.
 } finally {
   journal.close();
+  await credentials.close();
 }
 ```
 

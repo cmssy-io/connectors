@@ -166,7 +166,7 @@ function readProfile(profile) {
  * created itself.
  *
  * createAllegroMarketplace({
- *   request,        // seller(env, store).request from ./api.js
+ *   request,        // seller(env, vault).request from ./api.js
  *   journal,        // durable { get(key), put(key, entry) }, the engine journal fits
  *   environment,    // must be "sandbox"
  *   sellerId,       // Allegro seller id, checked against GET /me on every call

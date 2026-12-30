@@ -20,10 +20,11 @@ const STATUS_FAILURES = {
 };
 
 export class OAuthError extends Error {
-  constructor(code, message) {
+  constructor(code, message, revoked = false) {
     super(message);
     this.name = "OAuthError";
     this.code = code;
+    this.revoked = revoked;
   }
 }
 
@@ -139,18 +140,30 @@ export function createOAuth(config) {
           ...grant,
         }),
       });
-    } catch {
+    } catch (error) {
+      // Only a failure to establish the connection proves the grant wasn't spent.
+      if (
+        grant.grant_type === "refresh_token" &&
+        error instanceof TypeError &&
+        error.cause instanceof Error &&
+        "code" in error.cause &&
+        ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"].includes(String(error.cause.code))
+      )
+        throw new OAuthError("NOT_SENT", "OLX endpoint unreachable");
       throw new OAuthError("unavailable", "OLX token endpoint unavailable");
     }
     if (response?.status !== 200) {
-      try {
-        void response?.body?.cancel().catch(() => {});
-      } catch {}
       const [code, message] = STATUS_FAILURES[response?.status] ?? [
         "unavailable",
         "OLX token endpoint unavailable",
       ];
-      throw new OAuthError(code, message);
+      let revoked = false;
+      try {
+        if (grant.grant_type === "refresh_token" && code === "rejected")
+          revoked = (await response.json())?.error === "invalid_grant";
+        else void response?.body?.cancel().catch(() => {});
+      } catch {}
+      throw new OAuthError(code, message, revoked);
     }
     try {
       return await response.json();

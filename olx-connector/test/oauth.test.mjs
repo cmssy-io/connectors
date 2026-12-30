@@ -673,6 +673,11 @@ test("refresh keeps the previous grant only on a successful response without rot
     "rejected",
     "a revoked refresh token must surface as rejected so the caller reconnects",
   );
+  assert.equal(
+    error.revoked,
+    true,
+    "Only an explicit invalid_grant confirms revocation.",
+  );
   assertNoLeak(error, ["refresh-old-5c", CLIENT_SECRET], "refresh rejection");
   assert.equal(calls.length, 3, "refresh failures must not be retried");
 });

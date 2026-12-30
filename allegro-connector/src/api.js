@@ -16,7 +16,7 @@ async function request(url, options, redirect = "error") {
   return { res, data };
 }
 
-export function seller(env, store) {
+function deviceFlow(env) {
   const id = required(env.ALLEGRO_CLIENT_ID, "Set ALLEGRO_CLIENT_ID");
   const secret = required(
     env.ALLEGRO_CLIENT_SECRET,
@@ -24,7 +24,7 @@ export function seller(env, store) {
   );
   const authorization =
     "Basic " + Buffer.from(id + ":" + secret).toString("base64");
-  const key = "auth-" + encodeURIComponent(id);
+
   async function grant(path, args) {
     const { res, data } = await request(oauth + path, {
       method: "POST",
@@ -34,37 +34,52 @@ export function seller(env, store) {
       },
       body: new URLSearchParams(args),
     });
+    if (res.status === 400 && data?.error === "invalid_grant")
+      throw Object.assign(Error("Allegro authorization expired"), {
+        code: "REVOKED",
+      });
     if (
       !res.ok &&
       !["authorization_pending", "slow_down"].includes(data?.error)
     )
-      throw Error("OAuth " + res.status + " " + (data?.error ?? "failed"));
+      throw Error("OAuth failed (HTTP " + res.status + ")");
     return required(data, "No OAuth response");
   }
-  function save(data) {
+  function tokens(data) {
     required(
-      data.access_token && data.refresh_token && data.expires_in,
+      typeof data.access_token === "string" &&
+        data.access_token &&
+        typeof data.refresh_token === "string" &&
+        data.refresh_token &&
+        Number.isSafeInteger(data.expires_in) &&
+        data.expires_in > 0,
       "Invalid OAuth response",
     );
-    const auth = {
-      access: data.access_token,
-      refresh: data.refresh_token,
-      until: Date.now() + 1000 * data.expires_in,
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresAt: Date.now() + 1000 * data.expires_in,
     };
-    store.set(key, auth);
-    return auth;
   }
-  async function login() {
+  async function login(show) {
+    required(
+      typeof show === "function",
+      "Use an interactive terminal for device login",
+    );
     const code = await grant("device?client_id=" + encodeURIComponent(id), {});
     required(
       code.device_code && code.verification_uri_complete && code.expires_in,
       "Invalid device response",
     );
     required(
-      new URL(code.verification_uri_complete).origin === new URL(oauth).origin,
+      URL.canParse(code.verification_uri_complete) &&
+        new URL(code.verification_uri_complete).origin ===
+          new URL(oauth).origin &&
+        !new URL(code.verification_uri_complete).username &&
+        !new URL(code.verification_uri_complete).password,
       "Invalid verification host",
     );
-    console.log("Autoryzuj konto testowe:", code.verification_uri_complete);
+    show(code.verification_uri_complete);
     const expires = Date.now() + 1000 * code.expires_in;
     let seconds = Math.max(1, Number(code.interval || 5));
     while (Date.now() < expires) {
@@ -75,21 +90,99 @@ export function seller(env, store) {
       });
       if (data.error === "slow_down") seconds += 5;
       if (!data.error) {
-        save(data);
-        return;
+        return tokens(data);
       }
     }
     throw Error("Device login expired");
   }
+  return {
+    login,
+    async refresh(refreshToken) {
+      try {
+        return tokens(
+          await grant("token", {
+            grant_type: "refresh_token",
+            refresh_token: refreshToken,
+          }),
+        );
+      } catch (error) {
+        // Only a failure to establish the connection proves the grant wasn't spent.
+        if (
+          error instanceof TypeError &&
+          ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED"].includes(error.cause?.code)
+        )
+          throw Object.assign(Error("Allegro endpoint unreachable"), {
+            code: "NOT_SENT",
+          });
+        throw error;
+      }
+    },
+  };
+}
+
+async function identify(accessToken) {
+  const { res, data } = await request(sandbox + "/me", {
+    headers: { authorization: "Bearer " + accessToken, accept: media },
+  });
+  required(
+    res.ok && typeof data?.id === "string" && /^\d+$/.test(data.id),
+    "Cannot verify Allegro seller",
+  );
+  return data.id;
+}
+
+// First-time setup. Never persist an unbound grant or return its credentials.
+export async function discoverSeller(env, show) {
+  const tokens = await deviceFlow(env).login(show);
+  return identify(tokens.accessToken);
+}
+
+export function seller(env, vault) {
+  required(
+    typeof vault?.scope === "function",
+    "Use an installation credential vault. Run login again.",
+  );
+  const { integrationId } = cmssy(env.CMSSY_TOKEN, env);
+  const sellerId = env.ALLEGRO_SELLER_ID;
+  const boundSeller = sellerId;
+  required(
+    typeof sellerId === "string" && /^\d+$/.test(sellerId),
+    "Set ALLEGRO_SELLER_ID",
+  );
+  required(
+    typeof env.CMSSY_ACCOUNT_ID === "string" &&
+      /^[a-f0-9]{24}$/.test(env.CMSSY_ACCOUNT_ID),
+    "Set CMSSY_ACCOUNT_ID",
+  );
+  const oauthClient = deviceFlow(env);
+  const secret = env.ALLEGRO_CLIENT_SECRET;
+  const grant = vault.scope({
+    workspaceId: env.CMSSY_WORKSPACE_ID,
+    integrationId,
+    environment: "SANDBOX",
+    accountId: env.CMSSY_ACCOUNT_ID,
+    marketplace: "allegro",
+    sellerId,
+    clientId: env.ALLEGRO_CLIENT_ID,
+  });
+  const verify = async (access) => {
+    if ((await identify(access)) !== sellerId)
+      throw Object.assign(Error("Allegro seller mismatch"), {
+        code: "SELLER_UNVERIFIED",
+      });
+  };
+  async function login(show) {
+    const { revision } = await grant.status();
+    await grant.authorize(await oauthClient.login(show), verify, revision);
+  }
   async function token(force) {
-    const a = required(store.get(key), "Run login");
-    if (a.until >= Date.now() + 60000 && !force) return a;
-    return save(
-      await grant("token", {
-        grant_type: "refresh_token",
-        refresh_token: a.refresh,
+    return {
+      access: await grant.accessToken({
+        force,
+        verify,
+        refresh: oauthClient.refresh,
       }),
-    );
+    };
   }
   let verified = null;
   /**
@@ -118,14 +211,25 @@ export function seller(env, store) {
       "Unsupported sandbox request",
     );
     const expected = sellerId ?? (write ? verified?.id : null);
-    let auth = await token(false);
+    if (expected && expected !== boundSeller)
+      throw Object.assign(Error("Allegro seller mismatch"), {
+        code: "SELLER_UNVERIFIED",
+      });
+    // Only failures before dispatch can safely release the journal reservation.
+    const withheld = (error) => {
+      if (!write) throw error;
+      throw Object.assign(Error("Cannot verify the seller before writing"), {
+        code: "SELLER_UNVERIFIED",
+      });
+    };
+    let auth = await token(false).catch(withheld);
     const send = (target, payload) => {
       required(
         typeof path === "string" &&
           /^\/[\w./~?=&%-]*$/.test(path) &&
           !path.startsWith("//") &&
           !/token|secret|authorization/i.test(path) &&
-          ![secret, auth.access, auth.refresh].some((v) => path.includes(v)),
+          ![secret, auth.access].some((v) => path.includes(v)),
         "Unsafe sandbox path",
       );
       return request(
@@ -158,7 +262,7 @@ export function seller(env, store) {
         });
       verified = { access: auth.access, id: expected };
     };
-    await checkSeller();
+    await checkSeller().catch(withheld);
     if (write && deadlineMs !== undefined && !(Date.now() < deadlineMs))
       throw Object.assign(
         Error("The command deadline passed before dispatch"),
@@ -175,6 +279,12 @@ export function seller(env, store) {
         res.status === 200 && typeof data?.id === "string"
           ? { access: auth.access, id: data.id }
           : null;
+    if (verified && verified.id !== boundSeller) {
+      verified = null;
+      throw Object.assign(Error("Allegro seller mismatch"), {
+        code: "SELLER_UNVERIFIED",
+      });
+    }
     const target = res.headers.get("location");
     const next =
       target && URL.canParse(target, sandbox) ? new URL(target, sandbox) : null;
@@ -205,7 +315,7 @@ export function seller(env, store) {
       },
       body: JSON.stringify(body),
     });
-    if (res.status === 401 && retry) return api(path, body, false);
+    if (res.status === 401 && retry && !body) return api(path, body, false);
     if (command && body && res.status === 409) return api(path);
     if (command && !body && res.status === 404) return null;
     if (res.status === 404 && !body && path.startsWith("/sale/product-offers/"))
@@ -213,13 +323,16 @@ export function seller(env, store) {
         code: "OFFER_NOT_FOUND",
       });
     if (!res.ok)
-      throw Error(
-        "Allegro " + res.status + " " + (data?.errors?.[0]?.code ?? "failed"),
-      );
+      throw Error("Allegro request failed (HTTP " + res.status + ")");
     if (res.status === 202) return { pending: true };
     return required(data, "No Allegro response");
   }
-  return { login, api, request: sandboxRequest };
+  return {
+    login,
+    api,
+    request: sandboxRequest,
+    disconnect: () => grant.disconnect(),
+  };
 }
 
 export function cmssy(token, settings) {
