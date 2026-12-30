@@ -25,7 +25,7 @@ REFUNDS PENDING 1
 
 ## Moving an existing installation
 
-The [English guide](https://www.cmssy.com/blog/allegro-integration) and [Polish guide](https://www.cmssy.com/pl/blog/allegro-integration) also work with the original checkout. For a new installation use this repository.
+The [English guide](https://www.cmssy.com/blog/allegro-integration) and [Polish guide](https://www.cmssy.com/pl/blog/allegro-integration) use this repository. If you cloned cmssy-io/examples, clone cmssy-io/connectors separately before updating your existing checkout.
 
 For an existing seller, stop the old worker and confirm it has exited before switching. Back up the private configuration and the entire `.state` directory. Keep the same seller, workspace, integration, mappings and journal. Transfer the private files securely with restricted permissions and check any absolute paths. Never commit credentials or local state. Verify the seller with `npm start -- whoami` and check the workspace before enabling writes. Starting with an empty journal can replay earlier events. Run only one writer.
 
