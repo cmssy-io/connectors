@@ -1,6 +1,6 @@
 // External observer for synthetic worker telemetry. Pure: no I/O, no clock, no network.
-const TYPES = new Set(["attempt", "effect", "ack", "stop"]);
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const TYPES = new Set(["attempt", "effect", "ack", "stop", "heartbeat"]);
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const isId = (value) => typeof value === "string" && value.length > 0;
 
 function parse(event, index) {
@@ -11,9 +11,10 @@ function parse(event, index) {
   const { processId, taskId, attemptId, type, at } = event;
   if (!TYPES.has(type)) fail(`unknown type ${JSON.stringify(type)}`);
   if (!isId(processId)) fail("missing processId");
-  if (type !== "stop" && !(isId(taskId) && isId(attemptId))) fail(`${type} needs taskId and attemptId`);
+  if (type !== "stop" && type !== "heartbeat" && !(isId(taskId) && isId(attemptId)))
+    fail(`${type} needs taskId and attemptId`);
   const time = typeof at === "string" && ISO_UTC.test(at) ? Date.parse(at) : NaN;
-  if (Number.isNaN(time)) fail("at is not an ISO UTC timestamp");
+  if (Number.isNaN(time) || new Date(time).toISOString() !== at) fail("at is not an ISO UTC timestamp");
   return { processId, taskId, type, time, key: JSON.stringify([processId, taskId, attemptId]) };
 }
 
@@ -25,6 +26,7 @@ export function observe(events) {
   const perTask = new Map(); // taskId -> effect count
   const result = { overlap: false, duplicateEffects: 0, attempts: 0, effects: 0, unconfirmed: 0 };
   for (const { processId, taskId, type, key } of ordered) {
+    if (type === "heartbeat") continue;
     if (type === "stop") {
       for (const [k, a] of inFlight) if (a.processId === processId) inFlight.delete(k);
     } else if (type === "attempt") {

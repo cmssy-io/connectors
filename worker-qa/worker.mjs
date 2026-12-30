@@ -6,6 +6,8 @@ import { createConnector, createFakeCmssy, scopeOf, tickingClock } from "../chan
 // No URL, marketplace code, secrets or production switch in this entry point.
 if (
   Number(process.versions.node.split(".")[0]) < 26 ||
+  !process.execArgv.includes("--permission") ||
+  process.execArgv.some((arg) => arg.replaceAll("_", "-").startsWith("--permission-audit")) ||
   !process.permission ||
   process.permission.has("net") ||
   process.permission.has("child") ||
@@ -26,9 +28,7 @@ const emit = (type, fields = {}) =>
 async function barrier() {
   if (!process.send) return;
   await new Promise((resolve) => {
-    const timeout = setTimeout(finish, 10000);
     function finish() {
-      clearTimeout(timeout);
       process.off("message", finish);
       signal.removeEventListener("abort", finish);
       resolve();
@@ -53,14 +53,13 @@ async function probe() {
     entries: () => [...entries],
   };
   const ids = { taskId: "qa-boot-1", attemptId: randomUUID() };
+  const commandState = () => entries.get([workspaceId, accountId, "command", commandId].join("/"))?.state;
   const marketplace = openMemoryMarketplace({
     scope,
     clock,
-    faults: async (point) => {
-      if (point === "marketplace.apply:after") {
-        emit("effect", ids);
-        await barrier();
-      }
+    onMutation: async () => {
+      emit("effect", { ...ids, commandState: commandState() });
+      await barrier();
     },
   });
   const connector = createConnector({ cmssy, marketplace, journal, config, clock });
@@ -76,7 +75,7 @@ async function probe() {
     price: { amountMinor: 4900, currency: "PLN" },
     values: [{ fieldId: "material", source: "SET", unit: null, type: "ENUM", values: ["ceramic"] }],
   });
-  cmssy.operator.queue(listing, "PUBLISH", ids.taskId);
+  const { commandId } = cmssy.operator.queue(listing, "PUBLISH", ids.taskId);
   emit("attempt", { ...ids, initialEntries });
   const { commands } = await connector.sync();
   if (
@@ -85,13 +84,14 @@ async function probe() {
     cmssy.operator.listing(listing).bindings.length !== 1
   )
     throw new Error("Probe failed");
-  emit("ack", { ...ids, entries: journal.entries().length });
+  emit("ack", { ...ids, commandState: commandState() });
   while (!signal.aborted) {
     await sleep(60000, null, { signal }).catch((error) => {
       if (error.name !== "AbortError") throw error;
     });
     if (signal.aborted) break;
     await connector.sync();
+    cmssy.calls.length = 0;
     emit("heartbeat", { rss: process.memoryUsage().rss });
   }
 }

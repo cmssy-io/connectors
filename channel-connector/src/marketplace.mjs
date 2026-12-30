@@ -87,8 +87,8 @@ function checkContent(content) {
 }
 
 // Deliberately separate entry point so a missing disk path never selects volatile storage.
-export function openMemoryMarketplace({ scope, clock, faults }) {
-  return createMarketplace({ scope, clock, faults }, true);
+export function openMemoryMarketplace({ scope, clock, faults, onMutation }) {
+  return createMarketplace({ scope, clock, faults }, true, onMutation);
 }
 
 export function openMarketplace(options) {
@@ -101,7 +101,7 @@ function createMarketplace({
   clock = () => new Date(),
   faults,
   readOnly = false,
-}, volatile) {
+}, volatile, onMutation) {
   const file = volatile ? null : join(dir, "marketplace.json");
   if (!volatile && !readOnly) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   let state = !volatile && fs.existsSync(file)
@@ -245,6 +245,7 @@ function createMarketplace({
           at: now(),
         };
         save();
+        if (onMutation) await onMutation();
       }
       syncDirectory();
       await faults?.("marketplace.apply:after", action);

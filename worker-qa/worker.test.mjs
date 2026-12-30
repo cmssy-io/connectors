@@ -25,12 +25,13 @@ function start(t, events) {
     events.push(event);
     return event;
   }
-  return { child, next, exit };
+  return { child, next, exit, lines };
 }
 
 test("refuses a network grant or live configuration before the first task", () => {
   for (const [extra, env] of [
     [["--allow-net"], {}],
+    [["--permission-audit"], {}],
     [[], { ALLEGRO_BASE_URL: "https://example.invalid" }],
     [[], { MONGODB_URI: "private-value" }],
   ]) {
@@ -76,9 +77,10 @@ test(
     const events = [];
     const first = start(t, events);
     const a = await first.next("attempt");
-    await first.next("effect");
+    assert.equal((await first.next("effect")).commandState, "APPLYING");
     first.child.kill("SIGKILL");
     assert.deepEqual(await first.exit, [null, "SIGKILL"]);
+    assert.equal((await first.lines.next()).done, true, "unexpected buffered acknowledgement after crash");
     events.push({ processId: a.processId, type: "stop", at: new Date().toISOString() });
     const replacement = start(t, events);
     const b = await replacement.next("attempt");
@@ -86,7 +88,7 @@ test(
     assert.equal(b.initialEntries, 0);
     await replacement.next("effect");
     replacement.child.send("release");
-    assert.ok((await replacement.next("ack")).entries > 0);
+    assert.equal((await replacement.next("ack")).commandState, "DONE");
     replacement.child.kill("SIGTERM");
     await replacement.next("stop");
     assert.deepEqual(await replacement.exit, [0, null]);
@@ -99,3 +101,26 @@ test(
     });
   },
 );
+
+test("replaying a marketplace receipt reports only the first effect", async () => {
+  const { openMemoryMarketplace } = await import("../channel-connector/src/marketplace.mjs");
+  let effects = 0;
+  const market = openMemoryMarketplace({
+    scope: "qa",
+    onMutation: () => {
+      effects++;
+    },
+  });
+  const action = {
+    type: "CREATE",
+    offer: {
+      title: "Probe",
+      categoryId: "mugs",
+      price: null,
+      values: [{ fieldId: "material", values: ["ceramic"] }],
+    },
+  };
+  const first = await market.apply("task", action);
+  assert.deepEqual(await market.apply("task", action), first);
+  assert.equal(effects, 1);
+});

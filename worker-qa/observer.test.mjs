@@ -104,3 +104,11 @@ test("invalid input is rejected with the offending index", () => {
   for (const [event, message] of bad)
     assert.throws(() => observe([ok, event]), { name: "TypeError", message });
 });
+
+test("worker heartbeat is not an effect, timestamps must round-trip at millisecond precision", () => {
+  const events = run("A", "t1", "a1", [1, 2, 3]);
+  const heartbeat = { processId: "A", type: "heartbeat", at: at(4), rss: 5000 };
+  assert.deepEqual(observe([...events, heartbeat]), observe(events));
+  for (const time of ["2026-02-31T12:00:00.000Z", "2026-03-01T00:00:00.0001Z"])
+    assert.throws(() => observe([{ ...heartbeat, at: time }]), /ISO UTC/);
+});
