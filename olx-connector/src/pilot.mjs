@@ -1,0 +1,202 @@
+// @ts-check
+import { createConnector } from "../../channel-connector/src/index.mjs";
+import { digest } from "../../channel-connector/src/config.mjs";
+import { createMarketplace } from "./marketplace.mjs";
+import { readOrder, saleForOrder, syncOrders } from "./orders.mjs";
+import { consumeFeed } from "./feed.mjs";
+import { OlxError } from "./olx.mjs";
+
+const cycles = new WeakMap();
+
+export function createPilot({
+  partner,
+  config,
+  cmssy,
+  journal,
+  profile,
+  available,
+  clock = () => new Date(),
+  policy,
+  approveIncrease,
+}) {
+  const identity = partner.identity();
+  const scope = digest([
+    config.apiUrl,
+    config.workspaceId,
+    config.integrationId,
+    config.accountId,
+    identity,
+  ]);
+  if (journal.get("owner") && journal.get("owner") !== scope)
+    throw new OlxError("Foreign OLX journal");
+  journal.put("owner", scope);
+  let reconciledAt = null;
+  const reviewed = () =>
+    journal.entries().filter(([key]) => key.startsWith("order:"));
+  const reconciled = () => {
+    if (reconciledAt === null) return false;
+    const age = clock().getTime() - reconciledAt;
+    return (
+      age >= 0 &&
+      age < 60000 &&
+      reviewed().every(
+        ([, v]) => v.stage === "IMPORTED" || v.stage === "ACKNOWLEDGED",
+      )
+    );
+  };
+  const market = createMarketplace({
+    partner,
+    journal,
+    profile: { ...profile, scope },
+    available,
+    clock,
+    reconciled,
+    allowIncrease: (info) => reconciled() && approveIncrease?.(info),
+  });
+  const marketplace = {
+    ...market,
+    sale: (id) => readOrder(partner, id),
+    documentForSale: (order) =>
+      saleForOrder(order, partner, market.binding, policy),
+    sales: async () => {
+      if (!reconciled()) throw new OlxError("OLX orders need reconciliation");
+      return reviewed()
+        .filter(([, v]) => v.stage === "IMPORTED")
+        .map(([key]) => ({ id: key.slice(6) }));
+    },
+  };
+  const engine = createConnector({
+    faults: undefined,
+    marketplace,
+    cmssy,
+    journal,
+    clock,
+    config,
+  });
+  const observer = createConnector({
+    faults: undefined,
+    cmssy,
+    journal,
+    clock,
+    config,
+    marketplace: {
+      ...marketplace,
+      async sales() {
+        // Cover sales up to the first stock read before certifying that observation.
+        await orders(undefined);
+        return marketplace.sales();
+      },
+    },
+  });
+  const importSnapshot = (order) =>
+    createConnector({
+      faults: undefined,
+      cmssy,
+      journal,
+      config,
+      clock,
+      marketplace: { ...marketplace, sale: async () => order },
+    }).importSale(order.id);
+  async function orders(since, maxPages = 50) {
+    reconciledAt = null;
+    const started = clock().getTime();
+    const run = await syncOrders({
+      partner,
+      journal,
+      connector: engine,
+      since,
+      policy,
+      maxPages,
+      importSnapshot,
+    });
+    if (!run.hasMore) reconciledAt = started;
+    return {
+      ...run,
+      review: reviewed().filter(([, v]) => v.stage === "REVIEW").length,
+    };
+  }
+  async function cycle(since) {
+    await partner.verifySeller();
+    const sales = await orders(since);
+    if (!reconciled()) return { sales, paused: true };
+    const changes = await consumeFeed({
+      kind: "adverts",
+      since,
+      journal,
+      get: (path) => partner.request("GET", path),
+      handle: async (id) => {
+        if (!market.binding(id)) return;
+        const row = await market.offer(id);
+        journal.put("seen:" + id, {
+          state: row.state,
+          price: row.price,
+          quantity: row.quantity,
+          version: row.version,
+        });
+      },
+    });
+    if (changes.hasMore) return { sales, changes, paused: true };
+    const commands = await engine.sync();
+    return { sales, changes, commands, paused: false };
+  }
+  async function retryOrder(id) {
+    const retryId = id.toLowerCase();
+    reconciledAt = null;
+    return syncOrders({
+      partner,
+      journal,
+      connector: engine,
+      policy,
+      retryId,
+      importSnapshot,
+    });
+  }
+  async function acknowledgeCancellation(rawId, updatedAt) {
+    const id = rawId.toLowerCase();
+    reconciledAt = null;
+    const key = "order:" + id;
+    const previous = journal.get(key);
+    if (
+      previous?.stage !== "REVIEW" ||
+      previous.status !== "CANCELLED" ||
+      previous.updatedAt !== updatedAt
+    )
+      throw new OlxError("No matching cancellation to review");
+    await engine.verifyAccount();
+    const current = await readOrder(partner, id);
+    if (
+      current.status !== previous.status ||
+      current.updatedAt !== updatedAt ||
+      current.blocked
+    )
+      throw new OlxError("Cancellation changed during review");
+    journal.put(key, { ...previous, stage: "ACKNOWLEDGED" });
+  }
+  const serialize =
+    (fn) =>
+    (...args) => {
+      const run = (cycles.get(journal) ?? Promise.resolve()).then(() =>
+        fn(...args),
+      );
+      cycles.set(
+        journal,
+        run.then(
+          () => {},
+          () => {},
+        ),
+      );
+      return run;
+    };
+  return {
+    connector: {
+      observeStock: serialize(observer.observeStock),
+      importSale: serialize((id) => engine.importSale(id.toLowerCase())),
+      refreshDecision: serialize(engine.refreshDecision),
+    },
+    acknowledgeCancellation: serialize(acknowledgeCancellation),
+    marketplace,
+    cycle: serialize(cycle),
+    orders: serialize(orders),
+    retryOrder: serialize(retryOrder),
+  };
+}

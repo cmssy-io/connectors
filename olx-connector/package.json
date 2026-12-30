@@ -1,0 +1,29 @@
+{
+  "name": "cmssy-olx-connector",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "demo": "node src/demo.mjs",
+    "doctor": "node --env-file-if-exists=.env src/cli.mjs doctor",
+    "preview": "node --env-file-if-exists=.env src/cli.mjs preview",
+    "test": "node --test test/*.test.mjs",
+    "login": "node --env-file-if-exists=.env src/cli.mjs login",
+    "orders": "node --env-file-if-exists=.env src/cli.mjs orders",
+    "lifecycle": "node src/lifecycle.mjs",
+    "contract": "node test/check-schema.mjs",
+    "browser": "playwright test test/login.spec.mjs --workers=1",
+    "typecheck": "tsc --allowJs --noEmit --target es2023 --module nodenext --types node --skipLibCheck src/*.mjs test/*.mjs"
+  },
+  "dependencies": {
+    "@cmssy/core": "20.11.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.1",
+    "@types/node": "22.20.8",
+    "graphql": "^16.16.0",
+    "typescript": "5.7.2"
+  }
+}

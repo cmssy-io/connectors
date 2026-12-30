@@ -1,0 +1,175 @@
+// @ts-check
+const API = "https://www.olx.pl/api/partner/";
+const PAGE_SIZE = 50;
+const MAX_ADVERTS = 20_000;
+
+export class OlxError extends Error {}
+
+export function identifier(value) {
+  if (
+    !["string", "number"].includes(typeof value) ||
+    !/^[1-9]\d*$/.test(String(value)) ||
+    !Number.isSafeInteger(Number(value))
+  )
+    throw new OlxError("Invalid OLX identifier");
+  return String(value);
+}
+
+export function fixedPrice(price) {
+  if (
+    !price ||
+    price.currency !== "PLN" ||
+    price.trade !== false ||
+    price.budget !== false ||
+    price.negotiable !== false
+  )
+    return null;
+  if (typeof price.value !== "number" && typeof price.value !== "string")
+    return null;
+  const match = /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(String(price.value));
+  if (!match) return null;
+  const amountMinor =
+    Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
+  return amountMinor > 0 && amountMinor <= 2147483647
+    ? { amountMinor, currency: "PLN" }
+    : null;
+}
+
+function readAdvert(row) {
+  const id = identifier(row?.id);
+  if (typeof row.status !== "string" || !row.status.trim())
+    throw new OlxError("Missing OLX status");
+  if (row.status !== "active") return { id };
+  if (typeof row.title !== "string" || !row.title.trim())
+    throw new OlxError("Missing OLX title");
+  // An OLX external_id is not a trusted Cmssy SKU. Stock is not inferred from publication.
+  return {
+    id,
+    offer: {
+      id,
+      title: row.title,
+      state: "ACTIVE",
+      price: fixedPrice(row.price),
+    },
+  };
+}
+
+export function createOlxReader(options) {
+  return partner(options);
+}
+
+// A caller must supply a test transport for the write path until the pilot.
+export function createPilotPartner(options) {
+  if (typeof options.transport !== "function" || options.transport === fetch)
+    throw new OlxError("Use the offline OLX transport");
+  return partner(options, true);
+}
+
+function partner({ token, sellerId, transport = fetch }, pilot = false) {
+  const account = identifier(sellerId);
+  if (typeof token !== "string" || !/^[\x21-\x7e]+$/.test(token))
+    throw new OlxError("Set OLX_ACCESS_TOKEN");
+
+  async function get(path, method = "GET", body = undefined) {
+    if (
+      !/^(users\/me|adverts(?:\/[1-9]\d*(?:\/commands)?)?|orders\/[a-f0-9-]+|status\/(?:orders|adverts))(?:\?[^#]*)?$/.test(
+        path,
+      )
+    )
+      throw new OlxError("Unexpected OLX resource");
+    if (
+      method !== "GET" &&
+      (!pilot ||
+        !["POST", "PUT"].includes(method) ||
+        !path.startsWith("adverts"))
+    )
+      throw new OlxError("OLX write disabled");
+
+    try {
+      const origin = pilot ? "https://olx.invalid/api/partner/" : API;
+      const response = await transport(origin + path, {
+        method,
+        ...(body && { body: JSON.stringify(body) }),
+        redirect: "error",
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          ...(body && { "Content-Type": "application/json" }),
+          Authorization: "Bearer " + token,
+          Version: "2.0",
+          Accept: "application/json",
+        },
+      });
+      if (
+        method === "POST" &&
+        path.endsWith("/commands") &&
+        response.status === 204
+      )
+        return null;
+      if (
+        response.status !== 200 &&
+        !(method === "POST" && response.status === 201)
+      ) {
+        const message = {
+          401: "authorization required",
+          403: "access denied",
+          429: "rate limited",
+        }[response.status];
+        throw new OlxError(
+          "OLX HTTP " + response.status + " " + (message ?? "read failed"),
+        );
+      }
+      return await response.json();
+    } catch (error) {
+      if (error instanceof OlxError) throw error;
+      throw new OlxError("OLX unavailable or invalid JSON");
+    }
+  }
+
+  async function verifySeller() {
+    const profile = await get("users/me");
+    const id = identifier(profile?.data?.id ?? profile?.id);
+    if (
+      id !== account ||
+      (profile?.id != null && identifier(profile.id) !== id)
+    )
+      throw new OlxError("OLX seller mismatch");
+  }
+
+  async function scan() {
+    await verifySeller();
+    const seen = new Set();
+    const offers = [];
+    for (let page = 0; page <= 400; page++) {
+      const { data } =
+        (await get("adverts?offset=" + seen.size + "&limit=" + PAGE_SIZE)) ??
+        {};
+      if (!Array.isArray(data) || data.length > PAGE_SIZE)
+        throw new OlxError("Invalid OLX page");
+      if (!data.length) {
+        offers.sort((a, b) => Number(a.id) - Number(b.id));
+        return { offers, skipped: seen.size - offers.length };
+      }
+      for (const row of data) {
+        const { id, offer } = readAdvert(row);
+        if (seen.has(id))
+          throw new OlxError("Duplicate OLX advert during scan");
+        seen.add(id);
+        if (seen.size > MAX_ADVERTS)
+          throw new OlxError("OLX catalog too large");
+        if (offer) offers.push(offer);
+      }
+    }
+    throw new OlxError("OLX page limit reached");
+  }
+
+  return {
+    verifySeller,
+    request: async (method, path, body = undefined, beforeSend = () => {}) => {
+      await verifySeller();
+      beforeSend();
+      return get(path, method, body);
+    },
+    scan,
+    identity: () => ({ marketplace: "olx", account, namespace: "adverts" }),
+  };
+}
