@@ -102,8 +102,13 @@ export async function openMongoProgressStore({ client, dbName }) {
     if (current) {
       if (!stored || current.restoreId !== stored.restoreId) fail("STORE_INVALID", "restore generation mismatch");
       if (scopeOf(current.scope).key !== key) fail("STORE_INVALID", "the stored scope differs from its partition key");
+      const count = await receipts.countDocuments({ k: key, status: "PENDING" }, { session });
+      if (count !== current.pending) fail("STORE_INVALID", "pending count differs from receipts");
       return current;
     }
+    for (const child of [receipts, mappings])
+      if (await child.findOne({ k: key }, { session, projection: { _id: 1 } })) fail("STORE_INVALID", "orphaned records");
+    if (!stored && await heads.findOne({}, { session, projection: { _id: 1 } })) fail("STORE_INVALID", "missing store metadata");
     const head = { _id: key, ...newHead(scope, stored?.origin ?? "FRESH", stored?.restoreId ?? null) };
     if (create) {
       if (!stored) await meta.insertOne({ _id: "store", version: 1, origin: "FRESH", snapshotDigest: null, restoreId: null }, { session });
@@ -132,6 +137,11 @@ export async function openMongoProgressStore({ client, dbName }) {
     const target = scopeOf(input);
     const k = target.key;
 
+    const read = work => tx(async session => {
+      await loadHead(session, target, false);
+      return work(session);
+    });
+
     async function transition(plan, change) {
       return write(target, async (session, current) => {
         const next = plan(current, change);
@@ -145,13 +155,15 @@ export async function openMongoProgressStore({ client, dbName }) {
         return tx(async (session) => stateOf(await loadHead(session, target, false)));
       },
       async receipt(operationId) {
-        return receipts.findOne({ k, operationId: validId("operationId", operationId) }, bare);
+        const id = validId("operationId", operationId);
+        return read(session => receipts.findOne({ k, operationId: id }, { ...bare, session }));
       },
       async pending() {
-        return receipts.find({ k, status: "PENDING" }, bare).sort({ operationId: 1 }).toArray();
+        return read(session => receipts.find({ k, status: "PENDING" }, { ...bare, session }).sort({ operationId: 1 }).toArray());
       },
       async mapping(localId) {
-        return (await mappings.findOne({ k, localId: validId("localId", localId) }))?.remoteId ?? null;
+        const id = validId("localId", localId);
+        return read(async session => (await mappings.findOne({ k, localId: id }, { session }))?.remoteId ?? null);
       },
       async begin(input) {
         const intent = intentOf(input);

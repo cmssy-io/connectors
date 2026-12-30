@@ -89,6 +89,9 @@ test("a head cannot be used or exported under a different scope", async (t) => {
   await db.collection("progress_heads").updateOne({}, { $set: { "scope.workspaceId": "ws-2" } });
   await assert.rejects(store.snapshot(), { code: "SNAPSHOT_INVALID" }, "Resealing under the altered workspace would transfer ownership of the receipts.");
   await assert.rejects(part.read(), { code: "STORE_INVALID" });
+  await assert.rejects(part.receipt(intent.operationId), { code: "STORE_INVALID" });
+  await assert.rejects(part.pending(), { code: "STORE_INVALID" });
+  await assert.rejects(part.mapping("sku"), { code: "STORE_INVALID" });
   await assert.rejects(part.begin(intent), { code: "STORE_INVALID" });
 });
 
@@ -105,6 +108,7 @@ test("a malformed pending count cannot be sealed as a valid backup", async (t) =
   const { db, store, part } = await fresh(t);
   await part.begin(intent);
   await db.collection("progress_heads").updateOne({}, { $set: { pending: 0 } });
+  await assert.rejects(part.commit({ expectedRevision: 1, cursor: "next" }), { code: "STORE_INVALID" });
   await assert.rejects(store.snapshot(), { code: "SNAPSHOT_INVALID" }, "The backup must pass restore validation before it can leave the store.");
 });
 
@@ -159,4 +163,15 @@ test("restore refuses a store with rows even if its metadata was lost", async (t
   await part.begin(intent);
   await db.collection("progress_meta").deleteOne({ _id: "store" });
   await assert.rejects(store.restore(blank), { code: "NOT_EMPTY" });
+});
+
+test("restore reserves enough revisions to settle pending work and reopen", async (t) => {
+  const { sealSnapshot, MAX_INT } = await import("../src/contract.mjs");
+  const { store, part } = await fresh(t);
+  await part.begin(intent);
+  const { partitions } = await store.snapshot();
+  partitions[0].revision = MAX_INT - 2;
+  const target = await fresh(t);
+  await assert.rejects(target.store.restore(sealSnapshot(partitions)), { code: "SNAPSHOT_INVALID" });
+  assert.equal((await target.part.read()).mode, "ACTIVE");
 });

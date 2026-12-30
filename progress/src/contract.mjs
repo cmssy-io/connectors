@@ -287,7 +287,7 @@ export function openSnapshot(snapshot, restoreId) {
   for (const partition of snapshot.partitions) {
     check("partition", partition, PARTITION, "SNAPSHOT_INVALID");
     if (partition.restoreId !== snapshot.partitions[0].restoreId) invalid("mixed generations");
-    if (partition.revision >= MAX_INT) invalid("partition revision exhausted");
+    if (partition.revision + partition.pending + 1 >= MAX_INT) invalid("partition revision exhausted");
     if (violations(partition).length) invalid("a partition breaks a state invariant");
   }
   const sealed = sealSnapshot(snapshot.partitions);
