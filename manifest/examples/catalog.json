@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "catalog-export",
+  "version": "1.0.0",
+  "auth": { "method": "none" },
+  "config": [{ "key": "locale", "type": "string", "required": true }],
+  "capabilities": [
+    {
+      "operation": "READ_PRODUCTS",
+      "contractVersion": 1,
+      "grants": ["products:read"],
+      "webhooks": []
+    }
+  ]
+}

@@ -30,3 +30,5 @@ npm test
 Moving an existing Allegro worker? Follow the [migration steps](./allegro-connector/README.md#moving-an-existing-installation) to preserve its state.
 
 The shared engine originated in [cmssy-io/examples](https://github.com/cmssy-io/examples/tree/0fd877d37a1451a22a0ce1538a4ee6d4d9b4bf5d/channel-connector). See [LICENSE](./LICENSE).
+
+[Connector manifest v1](./manifest/README.md) defines operation permissions and how to review an upgrade.
