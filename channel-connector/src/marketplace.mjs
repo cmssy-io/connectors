@@ -86,16 +86,25 @@ function checkContent(content) {
       refuse("INVALID_FIELD", { field: field.id });
 }
 
-export function openMarketplace({
+// Deliberately separate entry point so a missing disk path never selects volatile storage.
+export function openMemoryMarketplace({ scope, clock, faults }) {
+  return createMarketplace({ scope, clock, faults }, true);
+}
+
+export function openMarketplace(options) {
+  return createMarketplace(options, false);
+}
+
+function createMarketplace({
   dir,
   scope,
   clock = () => new Date(),
   faults,
   readOnly = false,
-}) {
-  const file = join(dir, "marketplace.json");
-  if (!readOnly) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let state = fs.existsSync(file)
+}, volatile) {
+  const file = volatile ? null : join(dir, "marketplace.json");
+  if (!volatile && !readOnly) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let state = !volatile && fs.existsSync(file)
     ? JSON.parse(fs.readFileSync(file, "utf8"))
     : { scope, sequence: 0, offers: {}, requests: {}, sales: {} };
   if (state.scope !== scope)
@@ -104,6 +113,7 @@ export function openMarketplace({
   // Keep the last committed view for result() even when the disk is full.
   let committed = JSON.stringify(state);
   function save() {
+    if (volatile) return;
     const tmp = join(dir, randomUUID() + ".tmp");
     try {
       if (readOnly) throw new Error("The marketplace is open read-only");

@@ -1,0 +1,5 @@
+**
+!channel-connector/src/*.mjs
+!worker-qa/worker.mjs
+!worker-qa/Dockerfile
+!worker-qa/start.sh
