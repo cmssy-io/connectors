@@ -201,7 +201,7 @@ function readProfile(profile) {
  *   sale(saleId) => Promise<Sale | null>
  *   sales(offerId?) => Promise<Sale[]>
  *   apply(key, action, { deadlineMs }?) => Promise<{ externalOfferId, namespace, at }>
- *   result(key, { deadlineMs }?) => Promise<{ externalOfferId, namespace, at } | null>
+ *   result(key, { deadlineMs, action }?) => Promise<{ externalOfferId, namespace, at } | null>
  *
  * apply() takes CREATE (priced only), PRICE, CONTENT (title only), STATE ENDED
  * and QUANTITY. It throws MarketplaceError when nothing was written and a plain
@@ -715,12 +715,13 @@ export function createAllegroMarketplace({
     return result;
   }
 
-  async function result(key, { deadlineMs } = {}) {
+  async function result(key, { deadlineMs, action } = {}) {
     const deadline = until(deadlineMs);
     await verifySeller();
     const at = keyOf("apply", key);
     const entry = journal.get(at);
     if (!entry || entry.state === "REFUSED") return null;
+    if (action !== undefined && entry.action !== digest(action)) return null;
     return entry.state === "DONE" ? entry.result : confirm(at, entry, deadline);
   }
   const queued =

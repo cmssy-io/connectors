@@ -6,10 +6,11 @@ For the separate listing workflow, see [Test listings on Allegro Sandbox](CHANNE
 
 ## Try it offline
 
-From a checkout of [cmssy-io/examples](https://github.com/cmssy-io/examples), with Node.js 22.12+:
+Use Node.js 22.12 or later. Clone the full repository so the tests can load the shared channel engine.
 
 ```sh
-cd allegro-connector
+git clone --depth 1 https://github.com/cmssy-io/connectors.git
+cd connectors/allegro-connector
 npm run demo
 npm test
 ```
@@ -22,6 +23,12 @@ ORDERS SUCCESS 2
 REFUNDS PENDING 1
 ```
 
+## Moving an existing installation
+
+The [English guide](https://www.cmssy.com/blog/allegro-integration) and [Polish guide](https://www.cmssy.com/pl/blog/allegro-integration) also work with the original checkout. For a new installation use this repository.
+
+For an existing seller, stop the old worker and confirm it has exited before switching. Back up the private configuration and the entire `.state` directory. Keep the same seller, workspace, integration, mappings and journal. Transfer the private files securely with restricted permissions and check any absolute paths. Never commit credentials or local state. Verify the seller with `npm start -- whoami` and check the workspace before enabling writes. Starting with an empty journal can replay earlier events. Run only one writer.
+
 ## Connect your own workspace
 
 In [Cmssy](https://www.cmssy.io/dashboard), create a **new, empty workspace** as owner or admin. You need commerce access, permission to edit models and manage orders and integrations, and separate buyer and seller accounts in [Allegro Sandbox](https://apps.developer.allegro.pl.allegrosandbox.pl/). Use disposable offers and orders only. No internal access is required. The connector talks directly to https://api.cmssy.io/graphql. Avoid existing shops, webhooks and fulfillment automations. Imports may count against your organization’s order allowance.
@@ -29,7 +36,7 @@ In [Cmssy](https://www.cmssy.io/dashboard), create a **new, empty workspace** as
 1. Register a Device Flow app as the seller. Grant read access for profile, orders, payments, returns and offers. Offer writes are required for stock changes, including automatic restoration after cancellation. See the [OAuth guide](https://developer.allegro.pl/tutorials/uwierzytelnianie-i-autoryzacja-zlq9e75GdIR).
 2. Copy `.env.example` to `.env` in this directory. Set ALLEGRO_CLIENT_ID and ALLEGRO_CLIENT_SECRET. Run `npm start -- login`, approve in the seller account and save the printed seller ID as ALLEGRO_SELLER_ID. Run `npm start -- whoami` to verify it. Treat the login URL as sensitive.
 3. In Settings → Workspace copy the 24-character Workspace ID. In Settings → Region and taxes set PLN and gross prices before adding any products. In Commerce → Channels create a channel with key `allegro-qa`. In Settings → Headless → Integrations add and enable a connection. Grant the integration **and its key** `sales:import`, `sales:payments`, `orders:read`, `orders:cancel`, `inventory:read`, `products:read` and `sync:report` for the full exercise. Under Marketplace accounts, link `allegro`, the seller ID, channel and integration.
-4. Set CMSSY_TOKEN to the integration key (`ci_`), CMSSY_WORKSPACE_ID to the workspace ID and CMSSY_SYNC_REPORTS to on. Never paste secrets into a chat, a Git commit or the browser console. Use a separate checkout per seller and test workspace. Protect .env and .state. The connector checks the key against the ID locally, then sends X-Workspace-Id on every Cmssy request. Old CMSSY_WORKSPACE slugs are ignored. Start from a clean checkout when upgrading.
+4. Set CMSSY_TOKEN to the integration key (`ci_`), CMSSY_WORKSPACE_ID to the workspace ID and CMSSY_SYNC_REPORTS to on. Never paste secrets into a chat, a Git commit or the browser console. Use a separate checkout per seller and test workspace. Protect .env and .state. The connector checks the key against the ID locally, then sends X-Workspace-Id on every Cmssy request. Old CMSSY_WORKSPACE slugs are ignored. For an upgrade follow the migration steps above.
 5. In Commerce → Products select Create Products model if the catalog is empty. Reload after creation if needed. Create and publish QA Mug with SKU QA-MUG, price 12.30 and inventory 10. Use the same external ID for one Sandbox offer. Create the workspace before making a purchase. Buy one mug with free shipping, then simulate online payment. Set SHIPPING_VAT for paid shipping and FALLBACK_VAT only when the missing line rates are known. Supply percentages like 23. Never guess a rate.
 
 ### One order

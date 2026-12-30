@@ -560,6 +560,21 @@ test("CREATE refuses anything outside the template before writing", async () => 
   assert.equal(await market.result("bad-0"), null);
 });
 
+test("recovery requires the same action before and after a receipt is saved", async () => {
+  const world = sandbox();
+  world.write = "lost";
+  const action = create();
+  await assert.rejects(world.open().apply("publish", action), unknown);
+  const reopened = world.open();
+  const wrong = { action: create("QA blue mug", pln(5000)) };
+  assert.equal(await reopened.result("publish", wrong), null);
+  const receipt = await reopened.result("publish", { action });
+  assert.equal(receipt.externalOfferId, "9001");
+  assert.equal(await reopened.result("publish", wrong), null);
+  assert.deepEqual(await reopened.result("publish"), receipt);
+  assert.equal(world.count("POST"), 1);
+});
+
 test("a lost POST response is reconciled by marker and never posted again", async () => {
   const world = sandbox();
   const market = world.open();
@@ -1015,8 +1030,7 @@ test("PRICE compares the live price with the observation before any PATCH", asyn
     await assert.rejects(
       market.apply(key, price(3300, stale)),
       refused("PRICE_CONFLICT"),
-      "Allegro shows 32.00 PLN, the command last saw " +
-        JSON.stringify(stale),
+      "Allegro shows 32.00 PLN, the command last saw " + JSON.stringify(stale),
     );
     assert.equal(
       await market.result(key),
