@@ -19,6 +19,8 @@ Nothing is installed and no environment is read. The demo injects an in-memory C
 
 See [Conformance](./conformance/README.md) to test another marketplace adapter.
 
+[Managed command rehearsal](./MANAGED.md) covers synthetic failover and rollback on Node 22.13+. The ordinary CLI remains unchanged.
+
 ## Connect a workspace
 
 The hosted `listing` API is available across workspaces. Each integration needs explicit permissions. If the `listing` field is absent, the API is incompatible. A present field does not imply access. Use a separate empty test workspace. Create a new sales account for `demo-market` / `seller-1` and grant the same integration sales import and listing access. Sync replaces its declaration and full category catalog. Keep real accounts separate.
