@@ -68,7 +68,9 @@ export function planUpgrade(approved, candidate, binding) {
   }
   // Include the baseline, even if a revocation was followed by a re-grant (ABA).
   const reviewFingerprint = createHash("sha256")
-    .update(JSON.stringify([binding.approvalRevision, previous?.fingerprint, next.fingerprint]))
+    .update(
+      JSON.stringify([binding.approvalRevision, previous?.fingerprint, next.fingerprint, candidate.version]),
+    )
     .digest("hex");
   return { fingerprint: next.fingerprint, reviewFingerprint, retained, requiresConsent };
 }

@@ -150,6 +150,9 @@ test("WATCH_LISTINGS requires an explicit recipient and both minimum grants", ()
   assert.deepEqual(planUpgrade(null, watch, binding).requiresConsent, ["WATCH_LISTINGS"]);
   for (const delta of [
     { grants: ["listings:read"] },
+    { grants: ["events:read"] },
+    { grants: ["events:read", "events:read"] },
+    { webhooks: [{ topic: "listing.changed" }] },
     { webhooks: [] },
     { webhooks: [{ topic: "listing.command", recipient: "primary" }] },
   ]) {
@@ -184,4 +187,12 @@ test("declining a simultaneous expansion cannot reinstate a removed operation", 
     planUpgrade(old, price, binding).reviewFingerprint,
     planUpgrade(old, both, binding).reviewFingerprint,
   );
+});
+
+test("bind review to displayed release while keeping permissions stable", () => {
+  const review = planUpgrade(approved(price), both, binding);
+  assert.deepEqual(planUpgrade(approved(price), structuredClone(both), binding), review);
+  const updated = planUpgrade(approved(price), { ...both, version: "2.0.0" }, binding);
+  assert.notEqual(updated.reviewFingerprint, review.reviewFingerprint);
+  assert.equal(updated.fingerprint, review.fingerprint);
 });
