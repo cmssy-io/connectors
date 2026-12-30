@@ -6,7 +6,11 @@ Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, ma
 - `src/mongo.mjs` - MongoDB adapter (driver 7, transactions, needs a replica set).
 - `conformance/suite.mjs` - contract tests every adapter must pass.
 
-SQLite adapter, CLI, ownership lease and live dispatch are not part of this package yet.
+- [SQLite and offline CLI](CLI.md) require Node 22.13+ and a private local directory. Import the adapter from `cmssy-connector-progress/sqlite`.
+- [Legacy sources](LEGACY.md) include channel journals and Allegro Sandbox stores.
+- [Recovery rehearsal](REHEARSAL.md) uses disposable local workers and a synthetic receiver.
+
+Keep existing connector commands unchanged. This package has no live writer or ownership lease.
 
 ## Interface
 

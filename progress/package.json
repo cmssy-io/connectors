@@ -3,15 +3,18 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "exports": {
     ".": "./src/index.mjs",
-    "./conformance": "./conformance/suite.mjs"
+    "./conformance": "./conformance/suite.mjs",
+    "./sqlite": "./src/sqlite.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "mutants": "node scripts/mutants.mjs"
+    "test": "node --test legacy.test.mjs test/*.test.mjs",
+    "mutants": "node scripts/mutants.mjs",
+    "rehearsal": "node scripts/rehearsal.mjs",
+    "test:local": "node --test legacy.test.mjs test/cli.test.mjs test/sqlite*.test.mjs"
   },
   "dependencies": {
     "mongodb": "7.10.1"
