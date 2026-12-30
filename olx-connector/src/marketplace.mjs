@@ -147,7 +147,6 @@ export function createMarketplace({
     };
     if (deadlineMs - clock().getTime() < 25000)
       throw new OlxError("OLX lease too short");
-    journal.put("write:" + key, entry);
     const ack = await partner.request(plan.method, plan.path, plan.body, () => {
       // The offline stock source is synchronous. Check again after seller verification.
       if (
@@ -160,6 +159,7 @@ export function createMarketplace({
           Number.isSafeInteger(current) && current >= required && reconciled(),
         );
       }
+      journal.put("write:" + key, entry);
     });
     if (action.type === "CREATE" && ack?.data?.id != null)
       journal.put("write:" + key, {

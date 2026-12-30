@@ -639,5 +639,10 @@ test("a local reservation during final OLX read prevents an approved increase", 
   assert.equal(w.operator.onHand(listing.sku), 3);
   assert.equal(result.outcome, "REJECTED");
   assert.equal(w.rows.get("500").quantity, 5);
+  assert.equal(
+    w.journal.entries().filter(([key]) => key.startsWith("write:")).length,
+    1,
+    "only the publication was dispatched",
+  );
   assert.equal(w.writes.length, 1);
 });
