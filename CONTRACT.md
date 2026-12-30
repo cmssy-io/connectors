@@ -1,0 +1,9 @@
+# Installation and progress contract v1
+
+The host resolves an authorised installation from Cmssy. The connector never reads the Cmssy database. Treat wire IDs as opaque strings. Use server-resolved IDs, not user labels, hostnames, token IDs or owner IDs.
+
+- The state partition is the tuple (workspaceId, integrationId, environment, accountId, stream). accountId is the stable SalesAccount ID. environment is SANDBOX or PRODUCTION. Never infer missing scope from a filename or the last installation.
+- Integration is stable. A binding has connectorId, version, hostingMode (MANAGED or SELF_HOSTED), environment, accountId and a monotonic bindingRevision. Permission plans v2 include bindingRevision, approvalRevision and separate sales and listing assignment revisions. A plan confers no permissions. Recheck live grants, enabled status and relevant assignments before dispatch or retry. A stale plan cannot resume after A to B to A.
+- Hosting, ownership, token and version are not progress keys. A hosting transfer requires new approval, stopping the old writer and reconciling in-flight requests. A seller or environment change selects a different partition. Returning to a partition preserves receipts and requires fresh authorisation.
+- Store intent with a stable operationId and request fingerprint before external effects. Reject reuse with different input. Keep unresolved effects pending. Commit outcomes, mapping or cycle changes and progress together with a revision precondition. Do not advance over unresolved work. A restored backup cannot prove what happened later. Block dispatch until verified against external evidence.
+- No credentials or raw customer payloads in operational exports. No live execution in this release. A separate ownership lease and reconciliation are required before enabling a managed writer. Local and hosted stores must pass the same contract tests.

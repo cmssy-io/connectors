@@ -1,0 +1,19 @@
+{
+  "name": "cmssy-connector-progress",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./conformance": "./conformance/suite.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "mutants": "node scripts/mutants.mjs"
+  },
+  "dependencies": {
+    "mongodb": "7.10.1"
+  }
+}
