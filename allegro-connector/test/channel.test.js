@@ -461,6 +461,29 @@ test("noncanonical links and a reassigned SKU stop before stock is drawn", async
   assert.deepEqual(writes, []);
 });
 
+test("read-only check of a legacy sale retries its original document only on conflict", async () => {
+  const f = sample();
+  const checked = [];
+  const store = new Map();
+  let code = "CONFLICT";
+  const cms = {
+    check: async (doc) => {
+      checked.push(doc);
+      if (doc.soldAtPrecision) throw Object.assign(Error(code), { code });
+      return { imported: true };
+    },
+  };
+  const app = await connect(mock(f).api, cms, store, channelSettings());
+  assert.deepEqual(await app.order(f.id), { imported: true });
+  assert.equal(checked.length, 2);
+  assert.equal(checked[0].lines[0].offer.externalOfferId, "4001");
+  assert.deepEqual(checked[1], sale(f, SELLER, config));
+  code = "FORBIDDEN";
+  await assert.rejects(app.order(f.id), /FORBIDDEN/);
+  assert.equal(checked.length, 3);
+  assert.equal(store.size, 0);
+});
+
 test("replaying a sale from before channel mode retains the original document", async () => {
   const f = sample(),
     old = sale(f, SELLER, config),

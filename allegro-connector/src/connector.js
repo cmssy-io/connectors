@@ -249,6 +249,7 @@ export async function connect(api, cms, store, settings) {
     const doc = channel
       ? channelSale(f, account, settings, channel.links, channel.namespace)
       : sale(f, account, settings);
+    let legacy = false;
     const check = async () => {
       try {
         return await cms.check(doc);
@@ -259,8 +260,7 @@ export async function connect(api, cms, store, settings) {
       }
     };
     if (!write) return check();
-    let previous,
-      legacy = false;
+    let previous;
     if (channel) {
       previous = await cms.result(account, id, true);
       if (previous) {
