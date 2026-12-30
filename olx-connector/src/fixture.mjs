@@ -135,7 +135,7 @@ export function fixture() {
     clock,
     profile,
     policy,
-    available: async (sku) => operator.onHand(sku),
+    available: (sku) => operator.onHand(sku),
     approveIncrease: () => flags.increase,
   });
   async function command(id, op) {

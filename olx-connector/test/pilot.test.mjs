@@ -110,7 +110,7 @@ test("a workspace or integration cannot adopt another pilot's journal", (t) => {
         createPilot({
           ...w,
           profile,
-          available: async () => 0,
+          available: () => 0,
           policy: {},
           approveIncrease: () => false,
           config: { ...w.config, [key]: "other" },
@@ -348,9 +348,9 @@ test("missing OLX quantity never becomes a made-up stock observation", async (t)
 test("unknown write without a unique OLX match is never repeated", async (t) => {
   const w = setup(t);
   const send = w.partner.request;
-  w.partner.request = async (method, path, body) => {
+  w.partner.request = async (method, path, body, beforeSend) => {
     if (path.startsWith("adverts?external_id=")) return { data: [] };
-    return send(method, path, body);
+    return send(method, path, body, beforeSend);
   };
   w.flags.loseResponse = true;
   await assert.rejects(w.publish(), /UNKNOWN/);
@@ -375,10 +375,10 @@ test("stock proof never stores an unreadable second observation", async (t) => {
   const id = await w.publish();
   const send = w.partner.request;
   let reads = 0;
-  w.partner.request = async (method, path, body) => {
+  w.partner.request = async (method, path, body, beforeSend) => {
     if (path === "adverts/500" && ++reads === 2)
       delete w.rows.get("500").quantity;
-    return send(method, path, body);
+    return send(method, path, body, beforeSend);
   };
   await assert.rejects(observe(w, id), /not observable/);
   assert.equal(w.operator.listing(id).stock, null);
@@ -433,7 +433,7 @@ test("two workers sharing an open journal dispatch one POST", async (t) => {
   const second = createPilot({
     ...w,
     profile,
-    available: async () => 2,
+    available: () => 2,
     policy: {},
     approveIncrease: () => false,
   });
@@ -470,7 +470,7 @@ test("uppercase UUID in the feed uses one canonical sale identity", async (t) =>
   await w.publish();
   w.buy();
   const send = w.partner.request;
-  w.partner.request = async (method, path, body) => {
+  w.partner.request = async (method, path, body, beforeSend) => {
     if (path.startsWith("status/orders?"))
       return {
         data: [orderId.toUpperCase(), orderId],
@@ -479,7 +479,7 @@ test("uppercase UUID in the feed uses one canonical sale identity", async (t) =>
       };
     if (path === "orders/" + orderId)
       return { ...w.sales.get(orderId), id: orderId.toUpperCase() };
-    return send(method, path, body);
+    return send(method, path, body, beforeSend);
   };
   assert.equal((await w.worker.orders(since)).review, 0);
   assert.equal(w.journal.get("order:" + orderId).stage, "IMPORTED");
@@ -511,8 +511,8 @@ test("price readback detects a PUT that reset stock", async (t) => {
   const w = setup(t);
   const id = await w.publish();
   const send = w.partner.request;
-  w.partner.request = async (method, path, body) => {
-    const ack = await send(method, path, body);
+  w.partner.request = async (method, path, body, beforeSend) => {
+    const ack = await send(method, path, body, beforeSend);
     if (method === "PUT") delete w.rows.get("500").quantity;
     return ack;
   };
@@ -582,7 +582,7 @@ test("seller stock is rechecked after the availability lookup", async (t) => {
   const worker = createPilot({
     ...w,
     profile,
-    available: async () => {
+    available: () => {
       w.buy();
       return 5;
     },
@@ -619,4 +619,25 @@ test("operator actions use the same order identity as the feed", async (t) => {
   sale.updated_at = w.clock().toISOString();
   assert.equal((await w.worker.connector.importSale(external)).saleId, orderId);
   assert.equal(w.operator.onHand(listing.sku), 3);
+});
+
+test("a local reservation during final OLX read prevents an approved increase", async (t) => {
+  const w = setup(t);
+  const id = await w.publish();
+  await observe(w, id);
+  w.flags.increase = true;
+  w.operator.setOnHand(listing.sku, 7);
+  const send = w.partner.request;
+  let reads = 0;
+  w.partner.request = async (method, path, ...args) => {
+    const response = await send(method, path, ...args);
+    if (method === "GET" && path === "adverts/500" && ++reads === 3)
+      w.operator.setOnHand(listing.sku, 3);
+    return response;
+  };
+  const result = await w.command(id, "UPDATE_STOCK");
+  assert.equal(w.operator.onHand(listing.sku), 3);
+  assert.equal(result.outcome, "REJECTED");
+  assert.equal(w.rows.get("500").quantity, 5);
+  assert.equal(w.writes.length, 1);
 });

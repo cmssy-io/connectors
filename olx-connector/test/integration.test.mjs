@@ -258,7 +258,7 @@ function restartable(t) {
         importStatuses: ["ACCEPTED"],
         vatBySku: new Map([["CASE-1", 23]]),
       },
-      available: async (sku) => w.operator.onHand(sku),
+      available: (sku) => w.operator.onHand(sku),
       approveIncrease: () => false,
     });
   function restart() {

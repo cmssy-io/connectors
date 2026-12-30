@@ -148,7 +148,19 @@ export function createMarketplace({
     if (deadlineMs - clock().getTime() < 25000)
       throw new OlxError("OLX lease too short");
     journal.put("write:" + key, entry);
-    const ack = await partner.request(plan.method, plan.path, plan.body);
+    const ack = await partner.request(plan.method, plan.path, plan.body, () => {
+      // The offline stock source is synchronous. Check again after seller verification.
+      if (
+        action.type === "CREATE" ||
+        (action.type === "QUANTITY" && action.quantity > 0)
+      ) {
+        const current = available(link.sku);
+        const required = entry.quantity ?? 1;
+        requireAction(
+          Number.isSafeInteger(current) && current >= required && reconciled(),
+        );
+      }
+    });
     if (action.type === "CREATE" && ack?.data?.id != null)
       journal.put("write:" + key, {
         ...entry,
