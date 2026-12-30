@@ -10,7 +10,9 @@ Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, ma
 - [Legacy sources](LEGACY.md) include channel journals and Allegro Sandbox stores.
 - [Recovery rehearsal](REHEARSAL.md) uses disposable local workers and a synthetic receiver.
 
-Keep existing connector commands unchanged. This package has no live writer or ownership lease.
+- [Leases](#leases-guarded-mode) are optional: without them every call below behaves as before.
+
+Keep existing connector commands unchanged. This package has no live writer; it only offers the lease a writer would hold.
 
 ## Interface
 
@@ -54,6 +56,58 @@ The caller resolves the scope from an authorised installation and rechecks grant
 
 `violations(partition)` checks the structural part of these on a snapshot partition.
 
+## Leases (guarded mode)
+
+One writer per external resource, whichever installation or stream it works through. Both adapters, same API.
+
+```js
+const store = await openMongoProgressStore({ client, dbName, requireLease: true });   // same option on openSqliteProgressStore
+store.requireLease;   // true
+
+const resource = { marketplace, environment, sellerId, kind, resourceId };
+const fence = await store.claim({ resource, owner, ttlMs });   // { resource, owner, generation, epoch, expiresAt }
+try {
+  const renewed = await store.renew(fence, ttlMs);
+  const inherited = await store.unresolved(renewed);            // [{ scope, operationId, generation }]
+  const part = store.scope(existingScope, renewed);              // same API as store.scope(existingScope)
+  // Reconcile inherited effects before beginning fresh work.
+} finally {
+  await store.release(fence);
+}
+```
+
+- `resource` - four opaque ids plus `environment` (`SANDBOX` or `PRODUCTION`). It holds no workspace, integration or stream, so every installation of one seller contends for one lease. `owner` is an id unique per worker process. `ttlMs` is an integer 1..3600000 (`MAX_LEASE_TTL_MS`).
+- `fence` is plain data. Pass it back unchanged; `expiresAt` (ms, store clock) is information only.
+
+Rules:
+
+1. **One holder** - `claim` succeeds only on a lease that was never taken, was released or has expired (`LEASE_HELD` otherwise, also for the same `owner`).
+2. **Generation** - each claim returns `generation + 1`. The lease record survives release and expiry, so the number never repeats within an `epoch`. `renew` keeps the generation.
+3. **Fenced writes** - every write of a guarded partition checks, in its own transaction, that the fence is the current epoch, generation and owner (`LEASE_LOST`) and not expired (`LEASE_EXPIRED`). An expired lease refuses writes even when nobody took it over; `renew` refuses too, claim again. In MongoDB the check writes the lease document, so a takeover and a guarded write conflict and one retries. In SQLite both run under the file write lock.
+4. **Store clock** - expiry is judged by `$$NOW` on the MongoDB server or by SQLite on the host of the file. A worker never supplies a time.
+5. **Inherited intents** - an intent begun under a lease is recorded against the resource until it gets an outcome. Release and expiry do not remove it. A later generation is refused `begin` (new or retry) and any cursor or cycle change, in every partition, until it is settled (`INTENT_CONFLICT`). `unresolved(fence)` lists them; commit an outcome through `store.scope(thatScope, fence)`. Outcomes and mappings stay writable. Intents of the holder's own generation do not block it.
+6. **One resource per intent** - a fence of another resource can neither retry nor settle a recorded intent (`INTENT_CONFLICT`); a batch holding one such outcome is refused whole. A guarded outcome must name an intent recorded against the holder's resource, or a restored one.
+7. **requireLease** - `store.scope(scope)` without a fence refuses `begin`, `commit`, `block`, `unblock`, and `restore` is refused (`LEASE_REQUIRED`). Reads and `snapshot` need no lease. The open itself is refused (`INTENT_CONFLICT`) while any `PENDING` receipt has no resource recorded, i.e. was begun unfenced: settle it offline first. The option belongs to the open call, not to the data.
+8. **Restore** - leases are not in the snapshot. A restore deletes every lease, so the next claim starts at generation 1 under a new `epoch` and no earlier fence matches. Each restored `PENDING` receipt lost its resource and therefore blocks every resource of its environment until settled; `unresolved` lists it with `generation: null`.
+9. **No external I/O in a transaction** - `begin` commits the intent, the caller dispatches, `commit` stores the outcome. A lease lost in between surfaces at `commit`.
+
+### Upgrade, rollback and restore
+
+1. Stop all workers and revoke their store access. Run restore offline with exclusive access. An overlapping first claim can survive a restore because the restore snapshot cannot see later inserts.
+2. Open with `requireLease: true`. A pre-lease or unfenced `PENDING` receipt without a ledger entry rejects the open with `INTENT_CONFLICT`. Inspect the pending receipts offline using the original unguarded API. Reconcile against external evidence and commit each verified outcome before retrying. Never replay an unknown effect.
+3. Allow only managed writers to resume. Before rolling back, stop managed writers and reconcile outstanding work offline. An older binary cannot enforce these leases. Repeat the check on returning to managed mode.
+
+Limits:
+
+- The lease fences store writes only. A paused worker can still send a request it began before it lost the lease; the next holder is made to reconcile that intent, not protected from the request.
+- The caller maps partitions to resources. The store binds a pending intent to its resource. Other writes such as mappings still rely on the caller selecting the correct resource.
+- A process that opens the store without `requireLease` can write unfenced, as the offline CLI does. An unfenced intent is not recorded against a resource: it blocks nobody across partitions, a fenced commit cannot settle it, and it is caught only by the next managed open. Unfenced outcomes do settle recorded intents.
+- A resource is the whole conflict domain: one inherited intent blocks all dispatch on it. After a restore one unreconciled receipt blocks its whole environment.
+- Guarded writes on one resource serialise, across partitions.
+- SQLite: one file on one host. No network filesystem, no second host, and a wall clock stepped backwards can revive an expired lease that nobody took (a taken one stays fenced by generation). MongoDB: the clock is the primary's; a failover to a server with a different clock shifts expiry by the skew.
+- SQLite lease tables are added on the first writable open and the file version stays 1. Read-only handles on older files can inspect progress. Until the first writable open, `unresolved` and opening with both `readOnly: true` and `requireLease: true` fail with `LEASE_UNAVAILABLE`. On a read-only handle with `requireLease: true`, an unfenced write fails first with `LEASE_REQUIRED`. Writes reaching the read-only transaction fail with `READ_ONLY`.
+- Generations end at 2147483647 (`LEASE_LIMIT`).
+
 ## Persisted data
 
 Whitelisted keys only; an unknown key is refused, not dropped. Values:
@@ -89,8 +143,10 @@ progressStoreConformance({ name: "sqlite", create: async () => /* new, empty, is
 
 ```bash
 npm test          # conformance + MongoDB storage tests
-npm run mutants   # breaks 30 guards one by one in a temp copy; each must turn the suite red
+npm run mutants   # breaks guards one by one in a temp copy to verify the suite detects each change
 ```
+
+`conformance/lease.mjs` (`cmssy-connector-progress/conformance/lease`) is the lease contract for an adapter: `leaseConformance({ name, create, reopen })`.
 
 Tests use only `mongodb://127.0.0.1:27318/?directConnection=true`, create databases named `progress_test_<random>` and drop them afterwards. The URL is pinned in `test/mongo.test.mjs` on purpose.
 

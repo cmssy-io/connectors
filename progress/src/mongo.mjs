@@ -8,7 +8,11 @@ import {
   PATTERNS,
   ProgressError,
   blockOf,
+  checkLease,
+  claimOf,
   commitOf,
+  fenceOf,
+  guardOf,
   intentOf,
   newHead,
   openSnapshot,
@@ -16,16 +20,26 @@ import {
   planBlock,
   planCommit,
   planUnblock,
+  progressMoved,
   scopeOf,
+  scopeOfKey,
   sealSnapshot,
   stateOf,
+  ttlOf,
+  unattributedKey,
   unblockOf,
   validId,
 } from "./contract.mjs";
 
 const TXN = { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary" };
+const DURABLE = { writeConcern: { w: "majority" } };
 const DUPLICATE_KEY = 11000;
 const NAMESPACE_EXISTS = 48;
+const DOCUMENT_INVALID = 121;
+// $$NOW is the clock of the server that runs the statement; never a value a worker passed in.
+const LIVE = { $expr: { $gt: ["$expiresAt", "$$NOW"] } };
+const holder = (fence) => ({ _id: fence.key, epoch: fence.epoch, generation: fence.generation, owner: fence.owner });
+const toFence = ({ resource, owner, generation, epoch, expiresAt }) => ({ resource, owner, generation, epoch, expiresAt: expiresAt.getTime() });
 const bare = { projection: { _id: 0, k: 0 } };
 
 const str = (pattern) => ({ bsonType: "string", pattern: pattern.source });
@@ -73,13 +87,40 @@ export const MONGO_SCHEMAS = {
     outcomeRevision: orNull(int),
   }),
   progress_mappings: obj({ _id: rowId, k: key, localId: id, remoteId: id }),
+  // Leases stay out of the snapshot on purpose: a restore starts every lease again under a new epoch.
+  progress_leases: obj({
+    _id: key,
+    resource: obj({ marketplace: id, environment: pin(ENVIRONMENTS), sellerId: id, kind: id, resourceId: id }),
+    epoch: generation,
+    generation: { ...int, minimum: 1 },
+    owner: orNull(id),
+    expiresAt: orNull({ bsonType: "date" }),
+    writes: { bsonType: "long", minimum: 0 },
+  }),
+  progress_lease_intents: obj({ _id: rowId, k: key, operationId: id, r: key, generation: int }),
 };
 
 const fail = (code, message) => {
   throw new ProgressError(code, message);
 };
 
-export async function openMongoProgressStore({ client, dbName }) {
+// Both sides have a unique index on (k, operationId). Never join by operationId alone.
+const joinOperation = (from, filter = {}) => ({
+  $lookup: {
+    from,
+    let: { k: "$k", op: "$operationId" },
+    pipeline: [
+      { $match: { ...filter, $expr: { $and: [{ $eq: ["$k", "$$k"] }, { $eq: ["$operationId", "$$op"] }] } } },
+      { $project: { _id: 1 } },
+    ],
+    as: "matching",
+  },
+});
+const inheritedBy = (fence) => ({ r: { $in: fence.blockers }, generation: { $lt: fence.generation } });
+
+export async function openMongoProgressStore({ client, dbName, requireLease = false }) {
+  if (typeof requireLease !== "boolean") fail("INVALID", "requireLease is malformed");
+  const unfenced = () => requireLease && fail("LEASE_REQUIRED", "this store accepts writes only under a lease");
   const db = client.db(dbName);
   for (const [name, schema] of Object.entries(MONGO_SCHEMAS)) {
     const rules = { validator: { $jsonSchema: schema }, validationLevel: "strict", validationAction: "error" };
@@ -88,13 +129,40 @@ export async function openMongoProgressStore({ client, dbName }) {
       return db.command({ collMod: name, ...rules });
     });
   }
-  const [meta, heads, receipts, mappings] = Object.keys(MONGO_SCHEMAS).map((name) => db.collection(name));
+  const [meta, heads, receipts, mappings, leases, intents] = Object.keys(MONGO_SCHEMAS).map((name) => db.collection(name));
   await receipts.createIndex({ k: 1, operationId: 1 }, { unique: true });
   await receipts.createIndex({ k: 1, status: 1, operationId: 1 });
   await mappings.createIndex({ k: 1, localId: 1 }, { unique: true });
   await mappings.createIndex({ k: 1, remoteId: 1 }, { unique: true });
+  await intents.createIndex({ k: 1, operationId: 1 }, { unique: true });
+  await intents.createIndex({ r: 1, generation: 1 });
 
   const tx = (work) => client.withSession((session) => session.withTransaction(() => work(session), TXN));
+
+  if (requireLease) {
+    await receipts.createIndex({ status: 1, k: 1, operationId: 1 }, { partialFilterExpression: { status: "PENDING" } });
+    const missing = await tx(session => receipts.aggregate([
+      { $match: { status: "PENDING" } },
+      joinOperation(intents.collectionName),
+      { $match: { "matching.0": { $exists: false } } },
+      { $limit: 1 },
+    ], { session }).toArray());
+    if (missing.length) fail("INTENT_CONFLICT", "reconcile pending operations without a resource offline before starting a managed worker");
+  }
+
+  // A refused fence is told apart only after the fact: gone to another generation, or merely expired.
+  const refuse = async (fence, session) => checkLease(await leases.findOne({ _id: fence.key }, { session }), fence, false);
+
+  // The lease document is written, not just read: a takeover and a guarded write then conflict and one of them retries.
+  async function hold(session, fence) {
+    const { matchedCount } = await leases.updateOne({ ...holder(fence), ...LIVE }, { $inc: { writes: 1 } }, { session });
+    if (!matchedCount) await refuse(fence, session);
+  }
+
+  const inheritedRows = (fence) => [
+    { $match: inheritedBy(fence) },
+    joinOperation(receipts.collectionName, { status: "PENDING" }),
+  ];
 
   async function loadHead(session, { scope, key }, create) {
     const current = await heads.findOne({ _id: key }, { session });
@@ -133,18 +201,39 @@ export async function openMongoProgressStore({ client, dbName }) {
     if (!matchedCount) fail("REVISION_CONFLICT", "the partition moved past the expected revision");
   }
 
-  function partition(input) {
+  function partition(input, fence) {
     const target = scopeOf(input);
     const k = target.key;
+    const guard = fence === undefined ? null : guardOf(target.scope, fence);
+
+    const change = (work) => {
+      if (!guard) unfenced();
+      return write(target, async (session, current) => {
+        if (guard) await hold(session, guard);
+        return work(session, current);
+      });
+    };
+
+    // Invariant: what an earlier holder left unresolved on the resource is settled before anything new is dispatched or passed.
+    async function inherited(session) {
+      if (!guard) return;
+      let stale = false;
+      for await (const entry of intents.aggregate(inheritedRows(guard), { session })) {
+        if (entry.matching.length) fail("INTENT_CONFLICT", "an earlier holder left an unresolved operation on this resource");
+        stale = true;
+      }
+      // Only stale rows remained, settled by a pre-ledger writer. Clean them in the same snapshot.
+      if (stale) await intents.deleteMany(inheritedBy(guard), { session });
+    }
 
     const read = work => tx(async session => {
       await loadHead(session, target, false);
       return work(session);
     });
 
-    async function transition(plan, change) {
-      return write(target, async (session, current) => {
-        const next = plan(current, change);
+    async function transition(plan, input) {
+      return change(async (session, current) => {
+        const next = plan(current, input);
         await swap(session, current, next);
         return stateOf(next);
       });
@@ -167,23 +256,28 @@ export async function openMongoProgressStore({ client, dbName }) {
       },
       async begin(input) {
         const intent = intentOf(input);
-        return write(target, async (session, current) => {
+        return change(async (session, current) => {
           const existing = await receipts.findOne({ k, operationId: intent.operationId }, { ...bare, session });
           const plan = planBegin(current, existing, intent);
+          if (guard && existing?.status === "PENDING" &&
+              !await intents.findOne({ k, operationId: intent.operationId, r: guard.key }, { session }))
+            fail("INTENT_CONFLICT", "a pending operation belongs to a different resource");
+          await inherited(session);
           if (plan.created) {
             await swap(session, current, plan.head);
             await receipts.insertOne({ k, ...plan.receipt }, { session });
+            if (guard) await intents.insertOne({ k, operationId: intent.operationId, r: guard.key, generation: guard.generation }, { session });
           }
           return { created: plan.created, revision: plan.head.revision, receipt: plan.receipt };
         });
       },
       async commit(input) {
-        const change = commitOf(input);
+        const commit = commitOf(input);
         try {
-          return await write(target, async (session, current) => {
-            const next = planCommit(current, change);
+          return await change(async (session, current) => {
+            const next = planCommit(current, commit);
             await swap(session, current, next);
-            for (const { operationId, status, result } of change.outcomes) {
+            for (const { operationId, status, result } of commit.outcomes) {
               const { matchedCount } = await receipts.updateOne(
                 { k, operationId, status: "PENDING" },
                 { $set: { status, result, outcomeRevision: next.revision } },
@@ -191,8 +285,16 @@ export async function openMongoProgressStore({ client, dbName }) {
               );
               if (!matchedCount) fail("NOT_PENDING", "an outcome names an operation that is not pending");
             }
+            if (commit.outcomes.length) {
+              const filter = { k, operationId: { $in: commit.outcomes.map((row) => row.operationId) } };
+              if (guard) filter.r = { $in: guard.blockers };
+              const { deletedCount } = await intents.deleteMany(filter, { session });
+              if (guard && deletedCount !== commit.outcomes.length)
+                fail("INTENT_CONFLICT", "an outcome belongs to a different resource");
+            }
+            if (progressMoved(current, next)) await inherited(session);
             // The unique remote index rejects in-place swaps. Abort the whole commit on collision.
-            for (const { localId, remoteId } of change.mappings)
+            for (const { localId, remoteId } of commit.mappings)
               if (remoteId === null) await mappings.deleteOne({ k, localId }, { session });
               else await mappings.updateOne({ k, localId }, { $set: { remoteId } }, { upsert: true, session });
             return stateOf(next);
@@ -208,7 +310,58 @@ export async function openMongoProgressStore({ client, dbName }) {
   }
 
   return {
+    requireLease,
     scope: partition,
+    async claim(input) {
+      const { resource, key, owner, ttlMs } = claimOf(input);
+      // The document outlives release and expiry, so the generation only ever counts up.
+      const take = (filter, upsert) => leases.findOneAndUpdate(
+        filter,
+        [{ $set: {
+          resource: { $literal: resource },
+          epoch: { $ifNull: ["$epoch", newRestoreId()] },
+          generation: { $add: ["$generation", 1] },
+          owner: { $literal: owner },
+          expiresAt: { $add: ["$$NOW", ttlMs] },
+          writes: { $ifNull: ["$writes", { $toLong: 0 }] },
+        } }],
+        { upsert, returnDocument: "after", ...DURABLE },
+      );
+      try {
+        // Each step is one atomic statement: take a released or expired lease, else create the first one.
+        // The create matches no stored lease (generations start at 1), so it collides on _id with a live one.
+        return toFence(await take({ _id: key, $expr: { $not: [LIVE.$expr] } }, false) ?? await take({ _id: key, generation: 0 }, true));
+      } catch (error) {
+        if (error.code === DUPLICATE_KEY) fail("LEASE_HELD", "the resource is leased until it is released or expires");
+        if (error.code === DOCUMENT_INVALID) fail("LEASE_LIMIT", "lease generations exhausted");
+        throw error;
+      }
+    },
+    async renew(input, ttlMs) {
+      const fence = fenceOf(input);
+      const ttl = ttlOf(ttlMs);
+      const lease = await leases.findOneAndUpdate({ ...holder(fence), ...LIVE }, [{ $set: { expiresAt: { $add: ["$$NOW", ttl] } } }], { returnDocument: "after", ...DURABLE });
+      return lease ? toFence(lease) : refuse(fence);
+    },
+    async release(input) {
+      const fence = fenceOf(input);
+      const { matchedCount } = await leases.updateOne(holder(fence), { $set: { owner: null, expiresAt: null } }, DURABLE);
+      if (!matchedCount) await refuse(fence);
+    },
+    async unresolved(input) {
+      const fence = fenceOf(input);
+      return tx(async (session) => {
+        if (!(await leases.findOne({ ...holder(fence), ...LIVE }, { session }))) await refuse(fence, session);
+        const rows = await intents.aggregate([
+          ...inheritedRows(fence),
+          { $match: { "matching.0": { $exists: true } } },
+          { $sort: { k: 1, operationId: 1 } },
+        ], { session }).toArray();
+        return rows.map(({ k, operationId, r, generation }) => ({
+          scope: scopeOfKey(k), operationId, generation: r === fence.key ? generation : null,
+        }));
+      });
+    },
     async snapshot() {
       return tx(async (session) => {
         const all = (collection) => collection.find({}, { session }).toArray();
@@ -232,6 +385,7 @@ export async function openMongoProgressStore({ client, dbName }) {
       });
     },
     async restore(snapshot) {
+      unfenced();
       const restoreId = newRestoreId();
       const rows = openSnapshot(snapshot, restoreId);
       const snapshotDigest = snapshot.digest;
@@ -241,11 +395,17 @@ export async function openMongoProgressStore({ client, dbName }) {
         await tx(async (session) => {
           for (const collection of [meta, heads, receipts, mappings])
             if (await collection.countDocuments({}, { session, limit: 1 })) notEmpty();
+          if (await intents.countDocuments({}, { session, limit: 1 })) notEmpty();
           await meta.insertOne({ _id: "store", version: 1, origin: "RESTORED", snapshotDigest, restoreId }, { session });
+          // No lease survives a restore: the next claim starts a new epoch, so no earlier fence can match it.
+          await leases.deleteMany({}, { session });
           const fill = (collection, docs) => docs.length && collection.insertMany(docs, { session });
           await fill(heads, rows.map((row) => ({ _id: row.key, ...row.head })));
           await fill(receipts, tagged("receipts"));
           await fill(mappings, tagged("mappings"));
+          await fill(intents, rows.flatMap((row) => row.receipts.filter((entry) => entry.status === "PENDING").map((entry) => (
+            { k: row.key, operationId: entry.operationId, r: unattributedKey(row.head.scope.environment), generation: 0 }
+          ))));
         });
       } catch (error) {
         if (error.code === DUPLICATE_KEY) notEmpty();

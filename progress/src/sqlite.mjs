@@ -10,7 +10,11 @@ import {
   OUTCOMES,
   ProgressError,
   blockOf,
+  checkLease,
+  claimOf,
   commitOf,
+  fenceOf,
+  guardOf,
   intentOf,
   newHead,
   openSnapshot,
@@ -18,9 +22,13 @@ import {
   planBlock,
   planCommit,
   planUnblock,
+  progressMoved,
   scopeOf,
+  scopeOfKey,
   sealSnapshot,
   stateOf,
+  ttlOf,
+  unattributedKey,
   unblockOf,
   validId,
 } from "./contract.mjs";
@@ -105,6 +113,40 @@ PRAGMA application_id = ${SQLITE_APPLICATION_ID};
 PRAGMA user_version = ${SCHEMA_VERSION};
 `;
 
+// Added on a writable open and left out of the version 1 schema, so files and readers from before leases keep working.
+// Leases stay out of the snapshot on purpose: a restore starts every lease again under a new epoch.
+const SQLITE_LEASE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS leases (
+  r TEXT PRIMARY KEY,
+  marketplace ${need("TEXT", id("marketplace"))},
+  environment ${need("TEXT", among("environment", ENVIRONMENTS))},
+  seller_id ${need("TEXT", id("seller_id"))},
+  kind ${need("TEXT", id("kind"))},
+  resource_id ${need("TEXT", id("resource_id"))},
+  epoch ${need("TEXT", digest("epoch", 32))},
+  generation ${need("INTEGER", int("generation", 1))},
+  owner TEXT ${rule(orNull("owner", id("owner")))},
+  expires_at INTEGER ${rule(orNull("expires_at", "expires_at > 0"))},
+  ${rule("r = json_array(marketplace, environment, seller_id, kind, resource_id)")},
+  ${rule("(owner IS NULL) = (expires_at IS NULL)")}
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lease_intents (
+  k TEXT NOT NULL,
+  operation_id TEXT NOT NULL,
+  r TEXT NOT NULL,
+  generation ${need("INTEGER", int("generation"))},
+  PRIMARY KEY (k, operation_id),
+  FOREIGN KEY (k, operation_id) REFERENCES receipts (k, operation_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS lease_intents_resource ON lease_intents (r, generation);
+`;
+// The clock of the host that owns the file, read inside the transaction; never a value a worker passed in.
+const NOW = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+const LEASE = `SELECT epoch, generation, owner, expires_at AS expiresAt, coalesce(expires_at > ${NOW}, 0) AS live FROM leases WHERE r = ?`;
+// An intent blocks while its receipt is pending; a row left by a writer that settled the receipt without the ledger does not.
+const INHERITED = `FROM lease_intents JOIN receipts USING (k, operation_id)
+  WHERE receipts.status = 'PENDING' AND lease_intents.r IN (?, ?) AND lease_intents.generation < ?`;
+
 const RECEIPTS =
   "SELECT k, operation_id AS operationId, fingerprint, kind, status, remote_id AS remoteId, code, intent_revision AS intentRevision, outcome_revision AS outcomeRevision FROM receipts";
 const MAPPINGS = "SELECT k, local_id AS localId, remote_id AS remoteId FROM mappings";
@@ -164,8 +206,10 @@ function secureFile(input, readOnly) {
   return file;
 }
 
-export async function openSqliteProgressStore({ path, readOnly = false, busyTimeoutMs = 5000 }) {
+export async function openSqliteProgressStore({ path, readOnly = false, busyTimeoutMs = 5000, requireLease = false }) {
   if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 60000) fail("INVALID", "busyTimeoutMs is malformed");
+  if (typeof requireLease !== "boolean") fail("INVALID", "requireLease is malformed");
+  const unfenced = () => requireLease && fail("LEASE_REQUIRED", "this store accepts writes only under a lease");
   const db = new DatabaseSync(secureFile(path, readOnly), { readOnly });
   const cache = new Map();
   const q = (sql) => cache.get(sql) ?? cache.set(sql, db.prepare(sql)).get(sql);
@@ -178,6 +222,7 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
 
   // IMMEDIATE takes the write lock before the first read, so a read-check-write never runs on a stale head.
   function tx(work, mode = "IMMEDIATE") {
+    if (readOnly && mode === "IMMEDIATE") fail("READ_ONLY", "readonly progress store");
     try {
       db.exec(`BEGIN ${mode}`);
     } catch (error) {
@@ -195,15 +240,27 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
     }
   }
 
+  let hasLedger;
+  const requireLedger = () => {
+    if (!hasLedger) fail("LEASE_UNAVAILABLE", "open this progress store for writing once to add lease tables");
+  };
   try {
     // rollback journal + EXTRA + fullfsync: a commit that returned survives a crash or power loss.
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA synchronous = EXTRA; PRAGMA fullfsync = ON`);
     tx(() => {
       const pragma = (name) => Object.values(db.prepare(`PRAGMA ${name}`).get())[0];
       const used = db.prepare("SELECT count(*) AS n FROM sqlite_schema").get().n;
-      if (pragma("application_id") === SQLITE_APPLICATION_ID && pragma("user_version") === SCHEMA_VERSION) return;
-      if (readOnly || used || pragma("application_id") || pragma("user_version")) unsafe("the file is not a progress store");
-      db.exec(SQLITE_SCHEMA);
+      const known = pragma("application_id") === SQLITE_APPLICATION_ID && pragma("user_version") === SCHEMA_VERSION;
+      if (!known && (readOnly || used || pragma("application_id") || pragma("user_version"))) unsafe("the file is not a progress store");
+      if (!known) db.exec(SQLITE_SCHEMA);
+      if (!readOnly) db.exec(SQLITE_LEASE_SCHEMA);
+      hasLedger = !readOnly || q("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table' AND name IN ('leases', 'lease_intents')").get().n === 2;
+      if (requireLease) {
+        requireLedger();
+        if (q(`SELECT 1 FROM receipts LEFT JOIN lease_intents USING (k, operation_id)
+          WHERE receipts.status = 'PENDING' AND lease_intents.r IS NULL LIMIT 1`).get())
+          fail("INTENT_CONFLICT", "reconcile pending operations without a resource offline before starting a managed worker");
+      }
     }, readOnly ? "DEFERRED" : "IMMEDIATE");
   } catch (error) {
     db.close();
@@ -256,12 +313,32 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
     if (changes !== 1) fail("REVISION_CONFLICT", "the partition moved past the expected revision");
   }
 
-  function partition(input) {
+  // Runs inside the caller's transaction: the lease check and the write it guards share one write lock.
+  function held(fence, live) {
+    requireLedger();
+    const lease = q(LEASE).get(fence.key);
+    checkLease(lease, fence, live ?? lease?.live === 1);
+    return { resource: fence.resource, owner: fence.owner, generation: fence.generation, epoch: fence.epoch, expiresAt: lease.expiresAt };
+  }
+
+  function partition(input, fence) {
     const target = scopeOf(input);
     const k = target.key;
+    const guard = fence === undefined ? null : guardOf(target.scope, fence);
     const receiptOf = (operationId) => toReceipt(q(`${RECEIPTS} WHERE k = ? AND operation_id = ?`).get(k, operationId));
     const read = (work) => tx(() => work(loadHead(target, false)), "DEFERRED");
-    const write = (work) => tx(() => work(loadHead(target, true)));
+    const write = (work) => {
+      if (!guard) unfenced();
+      return tx(() => {
+        if (guard) held(guard);
+        return work(loadHead(target, true));
+      });
+    };
+    // Invariant: what an earlier holder left unresolved on the resource is settled before anything new is dispatched or passed.
+    const inherited = () => {
+      if (guard && q(`SELECT 1 ${INHERITED} LIMIT 1`).get(...guard.blockers, guard.generation))
+        fail("INTENT_CONFLICT", "an earlier holder left an unresolved operation on this resource");
+    };
 
     function transition(plan, change) {
       return write((current) => {
@@ -288,10 +365,15 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
         const intent = intentOf(input);
         return write((current) => {
           const plan = planBegin(current, receiptOf(intent.operationId), intent);
+          if (guard && !plan.created && plan.receipt.status === "PENDING" &&
+              !q("SELECT 1 FROM lease_intents WHERE k = ? AND operation_id = ? AND r = ?").get(k, intent.operationId, guard.key))
+            fail("INTENT_CONFLICT", "a pending operation belongs to a different resource");
+          inherited();
           if (plan.created) {
             swap(k, current, plan.head);
             const { operationId, fingerprint, kind, intentRevision } = plan.receipt;
             q("INSERT INTO receipts VALUES (?, ?, ?, ?, 'PENDING', NULL, NULL, ?, NULL)").run(k, operationId, fingerprint, kind, intentRevision);
+            if (guard) q("INSERT INTO lease_intents VALUES (?, ?, ?, ?)").run(k, operationId, guard.key, guard.generation);
           }
           return { created: plan.created, revision: plan.head.revision, receipt: plan.receipt };
         });
@@ -306,7 +388,12 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
               "UPDATE receipts SET status = ?, remote_id = ?, code = ?, outcome_revision = ? WHERE k = ? AND operation_id = ? AND status = 'PENDING'",
             ).run(status, result.remoteId, result.code, next.revision, k, operationId);
             if (changes !== 1) fail("NOT_PENDING", "an outcome names an operation that is not pending");
+            if (guard) {
+              const removed = q("DELETE FROM lease_intents WHERE k = ? AND operation_id = ? AND r IN (?, ?)").run(k, operationId, ...guard.blockers);
+              if (!removed.changes) fail("INTENT_CONFLICT", "an outcome belongs to a different resource");
+            } else q("DELETE FROM lease_intents WHERE k = ? AND operation_id = ?").run(k, operationId);
           }
+          if (progressMoved(current, next)) inherited();
           for (const { localId, remoteId } of change.mappings)
             if (remoteId === null) q("DELETE FROM mappings WHERE k = ? AND local_id = ?").run(k, localId);
             else {
@@ -323,7 +410,46 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
   }
 
   return {
+    requireLease,
     scope: partition,
+    async claim(input) {
+      const { resource, key, owner, ttlMs } = claimOf(input);
+      return tx(() => {
+        const lease = q(LEASE).get(key);
+        if (lease?.live) fail("LEASE_HELD", "the resource is leased until it is released or expires");
+        if (lease?.generation >= MAX_INT) fail("LEASE_LIMIT", "lease generations exhausted");
+        // The row outlives release and expiry, so the generation only ever counts up.
+        if (lease) q(`UPDATE leases SET generation = generation + 1, owner = ?, expires_at = ${NOW} + ? WHERE r = ?`).run(owner, ttlMs, key);
+        else q(`INSERT INTO leases VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ${NOW} + ?)`).run(key, ...Object.values(resource), randomBytes(16).toString("hex"), owner, ttlMs);
+        const { epoch, generation, expiresAt } = q(LEASE).get(key);
+        return { resource, owner, generation, epoch, expiresAt };
+      });
+    },
+    async renew(input, ttlMs) {
+      const fence = fenceOf(input);
+      const ttl = ttlOf(ttlMs);
+      return tx(() => {
+        held(fence);
+        q(`UPDATE leases SET expires_at = ${NOW} + ? WHERE r = ?`).run(ttl, fence.key);
+        return held(fence, true);
+      });
+    },
+    async release(input) {
+      const fence = fenceOf(input);
+      tx(() => {
+        held(fence, true);
+        q("UPDATE leases SET owner = NULL, expires_at = NULL WHERE r = ?").run(fence.key);
+      });
+    },
+    async unresolved(input) {
+      const fence = fenceOf(input);
+      return tx(() => {
+        held(fence);
+        return q(`SELECT k, operation_id AS operationId, lease_intents.r, lease_intents.generation ${INHERITED} ORDER BY k, operation_id`)
+          .all(...fence.blockers, fence.generation)
+          .map((row) => ({ scope: scopeOfKey(row.k), operationId: row.operationId, generation: row.r === fence.key ? row.generation : null }));
+      }, "DEFERRED");
+    },
     async snapshot() {
       return tx(() => {
         metadata();
@@ -339,17 +465,22 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
       }, "DEFERRED");
     },
     async restore(snapshot) {
+      unfenced();
       const restoreId = randomBytes(16).toString("hex");
       const rows = openSnapshot(snapshot, restoreId);
       tx(() => {
         if (metadata()) fail("NOT_EMPTY", "restore needs an empty store");
         q("INSERT INTO meta VALUES (1, 1, 'RESTORED', ?, ?)").run(restoreId, snapshot.digest);
+        // No lease survives a restore: the next claim starts a new epoch, so no earlier fence can match it.
+        q("DELETE FROM leases").run();
         for (const { key, head, receipts, mappings } of rows) {
           putHead(key, head);
-          for (const row of receipts)
+          for (const row of receipts) {
             q("INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
               key, row.operationId, row.fingerprint, row.kind, row.status, row.result?.remoteId ?? null, row.result?.code ?? null, row.intentRevision, row.outcomeRevision,
             );
+            if (row.status === "PENDING") q("INSERT INTO lease_intents VALUES (?, ?, ?, 0)").run(key, row.operationId, unattributedKey(head.scope.environment));
+          }
           for (const row of mappings) q("INSERT INTO mappings VALUES (?, ?, ?)").run(key, row.localId, row.remoteId);
         }
       });

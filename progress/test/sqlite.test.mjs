@@ -104,8 +104,8 @@ test("storage refuses rows outside the contract whitelist", async () => {
   assert.match(plan.map((row) => row.detail).join(" "), /receipts_pending/, "checking the pending count must not scan settled history");
   assert.deepEqual(
     raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((row) => row.name),
-    ["heads", "mappings", "meta", "receipts"],
-    "the table set changed: a new table needs a whitelist and a snapshot decision",
+    ["heads", "lease_intents", "leases", "mappings", "meta", "receipts"],
+    "the table set changed: a new table needs a whitelist and a snapshot decision (leases are left out of the snapshot on purpose)",
   );
 
   const head = { k: KEY.replace("offers", "stock"), workspace_id: "ws-1", integration_id: "int-1", environment: "SANDBOX", account_id: "acc-1", stream: "stock", revision: 1, mode: "ACTIVE", block_reason: null, evidence: null, pending: 0, cursor: null, cycle_digest: null, cycle_offset: null, cycle_total: null, restore_id: null };

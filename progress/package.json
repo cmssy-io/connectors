@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.mjs",
     "./conformance": "./conformance/suite.mjs",
+    "./conformance/lease": "./conformance/lease.mjs",
     "./sqlite": "./src/sqlite.mjs"
   },
   "scripts": {
