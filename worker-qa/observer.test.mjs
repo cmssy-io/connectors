@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { observe } from "./observer.mjs";
+
+const at = (s) => `2026-01-01T00:00:${String(s).padStart(2, "0")}.000Z`;
+const ev = (s, type, processId, taskId, attemptId) => ({ processId, taskId, attemptId, type, at: at(s) });
+const stop = (s, processId) => ({ processId, type: "stop", at: at(s) });
+const run = (p, task, attempt, [a, e, k]) => [
+  ev(a, "attempt", p, task, attempt),
+  ev(e, "effect", p, task, attempt),
+  ev(k, "ack", p, task, attempt),
+];
+
+test("empty telemetry reports nothing", () => {
+  assert.deepEqual(observe([]), {
+    overlap: false,
+    duplicateEffects: 0,
+    attempts: 0,
+    effects: 0,
+    unconfirmed: 0,
+  });
+});
+
+test("natural redelivery after ack is a duplicate effect but not an overlap", () => {
+  const events = [...run("A", "t1", "a1", [1, 2, 3]), ...run("B", "t1", "b1", [4, 5, 6])];
+  assert.deepEqual(
+    observe(events),
+    { overlap: false, duplicateEffects: 1, attempts: 2, effects: 2, unconfirmed: 0 },
+    "B started after A acked, so A was no longer in flight",
+  );
+});
+
+test("forced overlap: second process attempts while the first is in flight", () => {
+  const events = [...run("A", "t1", "a1", [1, 3, 5]), ...run("B", "t1", "b1", [2, 4, 6])];
+  assert.deepEqual(observe(events), {
+    overlap: true,
+    duplicateEffects: 1,
+    attempts: 2,
+    effects: 2,
+    unconfirmed: 0,
+  });
+  assert.equal(observe([...events].reverse()).overlap, true, "verdict must come from `at`, not input order");
+});
+
+test("crash: stop releases the task and leaves its effect unconfirmed", () => {
+  const crashed = [ev(1, "attempt", "A", "t1", "a1"), ev(2, "effect", "A", "t1", "a1"), stop(3, "A")];
+  assert.deepEqual(
+    observe([...crashed, ...run("B", "t1", "b1", [4, 5, 6])]),
+    { overlap: false, duplicateEffects: 1, attempts: 2, effects: 2, unconfirmed: 1 },
+    "A stopped before B attempted; A never acked its effect",
+  );
+  const otherStopped = [ev(1, "attempt", "A", "t1", "a1"), stop(2, "C"), ev(3, "attempt", "B", "t1", "b1")];
+  assert.equal(observe(otherStopped).overlap, true, "a stop of process C must not release the attempt of A");
+});
+
+test("multiple tasks: overlap and duplicates are scoped per task", () => {
+  const events = [
+    ...run("A", "t1", "a1", [1, 3, 5]),
+    ...run("B", "t2", "b1", [2, 4, 6]),
+    ev(7, "attempt", "A", "t3", "a2"),
+    ev(8, "attempt", "A", "t3", "a3"),
+    ev(9, "effect", "A", "t3", "a2"),
+    ev(10, "effect", "A", "t3", "a3"),
+    ev(11, "effect", "A", "t3", "a3"),
+    ev(12, "ack", "A", "t3", "a2"),
+  ];
+  assert.deepEqual(
+    observe(events),
+    { overlap: false, duplicateEffects: 2, attempts: 4, effects: 5, unconfirmed: 2 },
+    "different tasks and same-process retries never overlap; ack of a2 must not confirm effects of a3",
+  );
+});
+
+test("equal timestamps keep input order", () => {
+  const ack = ev(2, "ack", "A", "t1", "a1");
+  const second = ev(2, "attempt", "B", "t1", "b1");
+  const first = ev(1, "attempt", "A", "t1", "a1");
+  assert.equal(
+    observe([second, ack, first]).overlap,
+    true,
+    "attempt listed before the ack at the same instant",
+  );
+  assert.equal(
+    observe([ack, second, first]).overlap,
+    false,
+    "ack listed before the attempt at the same instant",
+  );
+});
+
+test("invalid input is rejected with the offending index", () => {
+  const ok = ev(1, "attempt", "A", "t1", "a1");
+  assert.throws(() => observe("nope"), { name: "TypeError", message: "events must be an array" });
+  const bad = [
+    [null, /events\[1\]: not an object/],
+    [{ ...ok, type: "retry" }, /events\[1\]: unknown type "retry"/],
+    [{ ...ok, processId: "" }, /events\[1\]: missing processId/],
+    [{ ...ok, type: "effect", taskId: undefined }, /events\[1\]: effect needs taskId and attemptId/],
+    [{ ...ok, attemptId: 7 }, /events\[1\]: attempt needs taskId and attemptId/],
+    [{ type: "stop", at: at(1) }, /events\[1\]: missing processId/],
+    [{ ...ok, at: "2026-01-01T00:00:01+01:00" }, /events\[1\]: at is not an ISO UTC timestamp/],
+    [{ ...ok, at: "2026-13-01T00:00:01Z" }, /events\[1\]: at is not an ISO UTC timestamp/],
+    [{ ...ok, at: 1767225601000 }, /events\[1\]: at is not an ISO UTC timestamp/],
+  ];
+  for (const [event, message] of bad)
+    assert.throws(() => observe([ok, event]), { name: "TypeError", message });
+});
+
+test("worker heartbeat is not an effect, timestamps must round-trip at millisecond precision", () => {
+  const events = run("A", "t1", "a1", [1, 2, 3]);
+  const heartbeat = { processId: "A", type: "heartbeat", at: at(4), rss: 5000 };
+  assert.deepEqual(observe([...events, heartbeat]), observe(events));
+  for (const time of ["2026-02-31T12:00:00.000Z", "2026-03-01T00:00:00.0001Z"])
+    assert.throws(() => observe([{ ...heartbeat, at: time }]), /ISO UTC/);
+});
