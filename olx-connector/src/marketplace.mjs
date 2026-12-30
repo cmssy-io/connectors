@@ -1,0 +1,169 @@
+// @ts-check
+import { digest } from "../../channel-connector/src/config.mjs";
+import { OlxError, identifier } from "./olx.mjs";
+import {
+  createBody,
+  editable,
+  planUpdate,
+  readManaged,
+  requireAction,
+} from "./adverts.mjs";
+
+export function createMarketplace({
+  partner,
+  journal,
+  profile,
+  available,
+  allowIncrease,
+  reconciled,
+  clock = () => new Date(),
+}) {
+  const identity = partner.identity();
+  const linkKey = (id) => "advert:" + identifier(id);
+  const binding = (id) => journal.get(linkKey(id));
+  const get = (path) => partner.request("GET", path);
+  const detail = async (id) => (await get("adverts/" + identifier(id)))?.data;
+
+  async function offer(id) {
+    const link = binding(id);
+    return link ? readManaged(await detail(id), link) : null;
+  }
+
+  // Persist the intent before dispatch. A lost POST can only be resolved by a unique match.
+  async function result(key) {
+    const entry = journal.get("write:" + key);
+    if (!entry) return null;
+    if (entry.result) return entry.result;
+    let { link } = entry;
+    if (!link.id) {
+      const rows = (
+        await get(
+          "adverts?external_id=" +
+            encodeURIComponent(link.externalId) +
+            "&limit=2",
+        )
+      )?.data;
+      if (
+        !Array.isArray(rows) ||
+        rows.length !== 1 ||
+        String(rows[0].external_id) !== link.externalId
+      )
+        return null;
+      link = { ...link, id: identifier(rows[0].id) };
+    }
+    const previous = binding(link.id);
+    if (
+      previous &&
+      (previous.externalId !== link.externalId || previous.sku !== link.sku)
+    )
+      return null;
+    const row = await detail(link.id);
+    const seen = readManaged(row, link);
+    if (
+      seen.state !== entry.state ||
+      digest(editable(row)) !== link.content ||
+      (entry.amount != null && seen.price.amountMinor !== entry.amount) ||
+      (entry.quantity != null && seen.quantity !== entry.quantity)
+    )
+      return null;
+    const receipt = { namespace: identity.namespace, externalOfferId: link.id };
+    journal.put(linkKey(link.id), link);
+    journal.put("write:" + key, { ...entry, link, result: receipt });
+    return receipt;
+  }
+
+  async function dispatch(key, action, { deadlineMs = Infinity } = {}) {
+    const sent = digest(action);
+    const known = journal.get("write:" + key);
+    if (known) {
+      if (known.sent !== sent) throw new OlxError("Conflicting OLX command");
+      const receipt = await result(key);
+      if (!receipt) throw new OlxError("OLX write pending review");
+      return receipt;
+    }
+    let link, plan;
+    if (action.type === "CREATE") {
+      const externalId = digest([identity, profile.scope, key]).slice(0, 32);
+      const body = createBody(
+        action.offer,
+        profile,
+        externalId,
+        await available(action.offer.sku),
+      );
+      link = {
+        sku: action.offer.sku,
+        externalId,
+        content: digest(editable(body)),
+      };
+      plan = { method: "POST", path: "adverts", body };
+    } else {
+      link = binding(action.offerId);
+      requireAction(link);
+      const row = await detail(link.id);
+      plan = await planUpdate({ action, row, link, allowIncrease, profile });
+      if (action.type === "CONTENT")
+        link = { ...link, content: digest(editable(plan.body)) };
+      if (!plan) {
+        const receipt = {
+          namespace: identity.namespace,
+          externalOfferId: link.id,
+        };
+        journal.put("write:" + key, { sent, link, result: receipt });
+        return receipt;
+      }
+      // The order sweep or operator decision can take time. Re-read before the PUT.
+      const last = await detail(link.id);
+      if (digest(last) !== digest(row))
+        throw new OlxError("OLX changed during preparation");
+    }
+    if (
+      action.type === "CREATE" ||
+      (action.type === "QUANTITY" && action.quantity > 0)
+    )
+      requireAction(reconciled());
+    const entry = {
+      sent,
+      link,
+      state: action.type === "STATE" ? "ENDED" : "ACTIVE",
+      amount: action.offer?.price?.amountMinor ?? action.price?.amountMinor,
+      quantity: "quantity" in plan.body ? plan.body.quantity : undefined,
+    };
+    if (deadlineMs - clock().getTime() < 25000)
+      throw new OlxError("OLX lease too short");
+    journal.put("write:" + key, entry);
+    const ack = await partner.request(plan.method, plan.path, plan.body);
+    if (action.type === "CREATE" && ack?.data?.id != null)
+      journal.put("write:" + key, {
+        ...entry,
+        link: { ...link, id: identifier(ack.data.id) },
+      });
+    const receipt = await result(key);
+    if (!receipt) throw new OlxError("OLX readback mismatch");
+    return receipt;
+  }
+
+  let tail = Promise.resolve();
+  function apply(key, action, options) {
+    const run = tail.then(() => dispatch(key, action, options));
+    tail = run.catch(() => {});
+    return run;
+  }
+  return {
+    identity: partner.identity,
+    offer,
+    apply,
+    result,
+    binding,
+    categories: async () =>
+      profile.categories.map(({ id, name, schemaVersion }) => ({
+        id,
+        name,
+        schemaVersion,
+        parentId: null,
+      })),
+    schema: async (id) => {
+      const c = profile.categories.find((item) => item.id === id);
+      return c ? { schema: c.schema, version: c.schemaVersion } : null;
+    },
+  };
+}
