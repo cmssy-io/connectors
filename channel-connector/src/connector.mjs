@@ -1,22 +1,8 @@
 import { describeError, digest, isOutcomeUnknown } from "./config.mjs";
+import { managedRunner } from "./managed.mjs";
 import { creationTime, MarketplaceError } from "./marketplace.mjs";
-
-// SDK 20.11 accepts custom operations. Its built-in report does not yet
-// forward creation evidence. Keep that path unchanged for ordinary reports.
-const CREATED_OFFER_REPORT = `
-  mutation ReportCreatedOffer($accountId: ID!, $commandId: ID!, $assignmentRevision: Int!,
-    $listingRevision: Int!, $contractVersion: Int!, $leaseToken: String!, $outcome: String!,
-    $namespace: String!, $externalOfferId: String!, $offerCreatedAt: String!,
-    $observedPrice: ListingImportPriceInput) {
-    listing {
-      reportCommand(accountId: $accountId, commandId: $commandId, assignmentRevision: $assignmentRevision,
-        listingRevision: $listingRevision, contractVersion: $contractVersion, leaseToken: $leaseToken,
-        outcome: $outcome, namespace: $namespace, externalOfferId: $externalOfferId,
-        offerCreatedAt: $offerCreatedAt, observedPrice: $observedPrice) {
-        commandId accountId listingId status
-      }
-    }
-  }`;
+import { claimPayload, matchesClaim, refusal, reportCommand, saleDocument } from "./wire.mjs";
+export { saleDocument } from "./wire.mjs";
 
 const CONTRACT = 1;
 const PRICE_CONTRACT = 2;
@@ -115,68 +101,43 @@ export function plan(command, payload, namespace) {
     : reject("REJECTED");
 }
 
-function refusal(error, payload) {
-  if (error.code === "RATE_LIMITED")
-    return {
-      outcome: "REJECTED",
-      errorCode: "RATE_LIMITED",
-      retryAfterSeconds: Math.min(86_400, Math.max(1, error.retryAfterSeconds ?? 60)),
-    };
-  if (
-    error.code === "INVALID_FIELD" &&
-    payload.values?.some((value) => value.fieldId === error.field)
-  )
-    return { outcome: "REJECTED", errorCode: "INVALID_FIELD", field: error.field };
-  return { outcome: "REJECTED", errorCode: "REJECTED" };
-}
-
-export function saleDocument(sale, { marketplace, account, namespace }) {
-  const total = sale.unitPrice * sale.quantity;
-  const tax = Math.round((total * sale.taxRate) / (100 + sale.taxRate));
-  return {
-    source: { marketplace, account },
-    saleId: sale.id,
-    soldAt: sale.soldAt,
-    soldAtPrecision: "MILLISECOND",
-    currency: sale.currency,
-    pricesIncludeTax: true,
-    taxRounding: "PER_LINE",
-    lines: [
-      {
-        id: sale.id + "-1",
-        name: sale.title,
-        ...(sale.sku && { sku: sale.sku }),
-        quantity: sale.quantity,
-        unitPrice: sale.unitPrice,
-        discount: 0,
-        total,
-        tax,
-        taxRate: sale.taxRate,
-        offer: { namespace, externalOfferId: sale.offerId },
-      },
-    ],
-    totals: { subtotal: total, discount: 0, shipping: 0, tax, total },
-  };
-}
-
 // Keep scan, readback and reporting in one turn, even across instances
 // sharing this journal. File journals already exclude a second process.
 const syncs = new WeakMap();
 
 export class SaleChangedError extends Error {}
 
-export function createConnector({
+export function createConnector(options) {
+  if ("managed" in options || ![undefined, "SELF_HOSTED"].includes(options.config.hostingMode))
+    throw new Error("Managed installations require createManagedConnector");
+  return engine(options);
+}
+
+export function createManagedConnector(options) {
+  if ("journal" in options) throw new Error("Legacy journals are not managed progress");
+  const { cmssy, marketplace, faults } = options;
+  const config = { ...options.config };
+  const clock = options.clock ?? (() => new Date());
+  const run = managedRunner({ ...options, config, clock });
+  return {
+    sync: (settings) => run((guard) =>
+      engine({ cmssy, marketplace, faults, config, clock, journal: guard.journal }, guard).sync(settings)),
+  };
+}
+
+function engine({
   cmssy,
   marketplace,
   journal,
   config,
   clock = () => new Date(),
   faults,
-}) {
+}, guard) {
   const { accountId, workspaceId } = config;
   const { listings } = cmssy;
   const identity = marketplace.identity();
-  const keyOf = (kind, ...parts) => [workspaceId, accountId, kind, ...parts].join("/");
+  const prefix = guard ? [guard.keyPrefix] : [workspaceId, accountId];
+  const keyOf = (kind, ...parts) => [...prefix, kind, ...parts].join("/");
   const commandKey = (commandId) => keyOf("command", commandId);
 
   async function record(key, entry) {
@@ -199,11 +160,12 @@ export function createConnector({
       if (seen.has(page.nextCursor)) throw new Error("Cmssy repeated a page cursor");
       seen.add((after = page.nextCursor));
     }
-    journal.put(key, { after });
+    if (!guard) journal.put(key, { after });
   }
 
   async function reconcileClaim(key, entry) {
     const { command } = entry;
+    if (guard) await guard.authorize(entry);
     let seen;
     try {
       seen = await listings.command({ accountId, commandId: command.commandId });
@@ -223,13 +185,6 @@ export function createConnector({
     return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
   }
 
-  function matches(command, current) {
-    return current?.accountId === accountId && current.status === "CLAIMED" &&
-      current.attempt === command.attempt + 1 &&
-      ["commandId", "listingId", "operation", "contractVersion", "assignmentRevision", "listingRevision"]
-        .every((field) => current[field] === command[field]);
-  }
-
   async function claim(key, item) {
     const command = {
       commandId: item.commandId,
@@ -241,6 +196,17 @@ export function createConnector({
       attempt: item.attempt,
     };
     const entry = await record(key, { state: "CLAIMING", command });
+    if (guard) {
+      try {
+        await guard.authorize(entry);
+      } catch (error) {
+        const refused = await record(key, {
+          state: "REFUSED", command, reason: error.code, attemptedAt: clock().getTime(), needsOperator: true,
+        });
+        if (["ACCESS_DENIED", "STALE_PLAN", "STOCK_DENIED"].includes(error.code)) return refused;
+        throw error;
+      }
+    }
     let claimed;
     try {
       claimed = await listings.claimCommand({
@@ -254,19 +220,14 @@ export function createConnector({
       if (isOutcomeUnknown(error)) return reconcileClaim(key, entry);
       return record(key, { state: "REFUSED", command, attemptedAt: clock().getTime(), reason: error.code });
     }
-    if (!matches(command, claimed?.command) || !claimed.leaseToken?.trim())
+    if (!matchesClaim(accountId, command, claimed?.command) || !claimed.leaseToken?.trim())
       return record(key, { state: "UNKNOWN", command, reason: "INVALID_CLAIM", applied: false });
-    const data = claimed.payload;
-    const valid = data?.usable === true && data.operation === command.operation &&
-      data.contractVersion === command.contractVersion;
     return record(key, {
       state: "CLAIMED",
       command,
       leaseToken: claimed.leaseToken,
       leaseUntil: claimed.command.leaseUntil,
-      payload: valid
-        ? { ...data.fields, ...data.offer, price: data.price, stock: data.stock }
-        : null,
+      payload: claimPayload(command, claimed.payload),
     });
   }
 
@@ -274,9 +235,7 @@ export function createConnector({
     record(key, { ...entry, state: "REPORTING", report, reason });
 
   // Reserve time to persist the receipt and report back on the same lease.
-  const budgetFor = (entry) => ({
-    deadlineMs: Date.parse(entry.leaseUntil) - LEASE_MARGIN_MS,
-  });
+  const budgetFor = (entry) => ({ deadlineMs: Date.parse(entry.leaseUntil) - LEASE_MARGIN_MS });
 
   async function refreshDecision(commandId) {
     const key = commandKey(commandId);
@@ -302,7 +261,8 @@ export function createConnector({
     if (!(clock().getTime() < budget.deadlineMs))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "WRITE_OUTCOME_UNKNOWN");
     const { action } = plan(entry.command, entry.payload, identity.namespace);
-    const result = await marketplace.result(key, { ...budget, action });
+    const readBudget = guard ? await guard.authorize(entry, budget.deadlineMs) : budget;
+    const result = await marketplace.result(key, { deadlineMs: readBudget.deadlineMs, action });
     if (result) return record(key, { ...entry, state: "APPLIED", result });
     const retryAt = await marketplace.pendingUntil?.(key);
     // A due receipt (including Retry-After: 0) may have exhausted this
@@ -321,23 +281,30 @@ export function createConnector({
       return reporting(key, entry, { outcome: "REJECTED", errorCode: "UNSUPPORTED" });
     const planned = plan(command, payload, identity.namespace);
     if (planned.reject) return reporting(key, entry, planned.reject);
-    const applying = await record(key, { ...entry, state: "APPLYING", startedAt: clock().getTime() });
+    const budget = budgetFor(entry);
+    const intent = guard ? await guard.begin(entry, planned.action, budget.deadlineMs) : undefined;
+    const applying = await record(key, {
+      ...entry, state: "APPLYING", startedAt: clock().getTime(), ...(guard && { intent }),
+    });
     // A restart or fsync can outlive the assignment, permission or lease.
-    let current;
-    try {
-      current = await listings.command({ accountId, commandId: command.commandId });
-    } catch (error) {
-      if (isOutcomeUnknown(error)) {
-        await record(key, entry);
-        throw error;
+    if (!guard) {
+      let current;
+      try {
+        current = await listings.command({ accountId, commandId: command.commandId });
+      } catch (error) {
+        if (isOutcomeUnknown(error)) {
+          await record(key, entry);
+          throw error;
+        }
       }
+      if (!matchesClaim(accountId, command, current) || current.leaseUntil !== entry.leaseUntil ||
+          !(Date.parse(entry.leaseUntil) - clock().getTime() >= LEASE_MARGIN_MS))
+        return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
     }
-    if (!matches(command, current) || current.leaseUntil !== entry.leaseUntil ||
-        !(Date.parse(entry.leaseUntil) - clock().getTime() >= LEASE_MARGIN_MS))
-      return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
+    if (guard) budget.deadlineMs = (await guard.authorize(applying, budget.deadlineMs)).deadlineMs;
     let result;
     try {
-      result = await marketplace.apply(key, planned.action, budgetFor(entry));
+      result = await marketplace.apply(key, planned.action, budget);
     } catch (error) {
       if (error instanceof MarketplaceError)
         return reporting(key, applying, refusal(error, payload),
@@ -349,13 +316,19 @@ export function createConnector({
 
   async function readback(key, entry) {
     const { command, result } = entry;
+    if (guard) {
+      await guard.authorize(entry, budgetFor(entry).deadlineMs);
+      if (result?.namespace !== identity.namespace || !result.externalOfferId ||
+          (command.operation !== "PUBLISH" && result.externalOfferId !== entry.payload.externalOfferId))
+        return reporting(key, entry, { outcome: "UNKNOWN" }, "RECEIPT_MISMATCH");
+    }
     const seen = await marketplace.offer(result.externalOfferId);
     const observedAt = clock().toISOString();
     const created = creationTime(seen?.createdAt);
     const verified = command.operation === "PUBLISH" && created &&
       created.start <= Date.parse(observedAt) && created.end > entry.startedAt;
     const priced = command.contractVersion === PRICE_CONTRACT;
-    if (!seen || (priced && !isMoney(seen.price)) ||
+    if (!seen || (guard && seen.id !== result.externalOfferId) || (priced && !isMoney(seen.price)) ||
         (command.contractVersion === STOCK_CONTRACT && !Number.isSafeInteger(seen.quantity)))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "READBACK_MISSING");
     return reporting(key, entry, {
@@ -383,23 +356,13 @@ export function createConnector({
   async function send(key, entry) {
     const { command, report, reason } = entry;
     try {
-      const input = {
-        accountId,
-        commandId: command.commandId,
-        assignmentRevision: command.assignmentRevision,
-        listingRevision: command.listingRevision,
-        contractVersion: command.contractVersion,
-        leaseToken: entry.leaseToken,
-        ...report,
-      };
-      const receipt = report.offerCreatedAt && cmssy.execute
-        ? (await cmssy.execute(CREATED_OFFER_REPORT, input)).listing.reportCommand
-        : await listings.reportCommand(input);
+      if (guard) await guard.authorize(entry, budgetFor(entry).deadlineMs);
+      const receipt = await reportCommand(cmssy, accountId, entry);
       if (receipt?.commandId !== command.commandId || receipt.accountId !== accountId ||
           receipt.listingId !== command.listingId)
         throw new Error("Missing or inconsistent command receipt");
       // A replay can return the operator's decision after an UNKNOWN report.
-      if (report.outcome === "UNKNOWN" && ["SUCCEEDED", "REJECTED"].includes(receipt.status))
+      if (!guard && report.outcome === "UNKNOWN" && ["SUCCEEDED", "REJECTED"].includes(receipt.status))
         return record(key, { state: "DONE", command, outcome: receipt.status });
       if (receipt.status !== report.outcome)
         throw new Error("Inconsistent command receipt status");
@@ -413,13 +376,14 @@ export function createConnector({
         applied: entry.result ? true : report.outcome === "UNKNOWN" ? null : false,
       });
     }
+    if (guard && entry.intent && report.outcome !== "UNKNOWN")
+      return record(key, { state: "REPORTED", command, intent: entry.intent, outcome: report.outcome, reason });
     return report.outcome === "UNKNOWN"
       ? record(key, { state: "UNKNOWN", command, reason, applied: null })
       : record(key, { state: "DONE", command, outcome: report.outcome, ...(reason && { reason }) });
   }
 
-  async function settle(item) {
-    const key = commandKey(item.commandId);
+  async function advance(key, item) {
     let entry = journal.get(key);
     if (!entry || entry.state === "REFUSED") entry = await claim(key, item);
     else if (entry.state === "CLAIMING") entry = await reconcileClaim(key, entry);
@@ -427,6 +391,30 @@ export function createConnector({
     else if (entry.state === "APPLYING") entry = await reconcileWrite(key, entry);
     if (entry.state === "APPLIED") entry = await readback(key, entry);
     if (entry.state === "REPORTING") entry = await send(key, entry);
+    if (guard && entry.state === "REPORTED") {
+      try {
+        await guard.finish(entry);
+        entry = await record(key, { ...entry, state: "DONE", needsOperator: false });
+      } catch (error) {
+        if (!["ACCESS_DENIED", "FORBIDDEN", "UNAUTHENTICATED", "INTENT_CHANGED"].includes(error.code)) throw error;
+        entry = await record(key, { ...entry, needsOperator: true });
+      }
+    }
+    return entry;
+  }
+
+  async function settle(item) {
+    const key = commandKey(item.commandId);
+    let entry;
+    try {
+      entry = await advance(key, item);
+    } catch (error) {
+      const current = journal.get(key);
+      if (!guard || error.code !== "COMMAND_LEASE_LOST" || !current?.command) throw error;
+      entry = await record(key, {
+        state: "UNKNOWN", command: current.command, reason: error.code, applied: current.intent ? null : false,
+      });
+    }
     const { commandId, operation } = entry.command;
     return {
       commandId,
@@ -525,6 +513,9 @@ export function createConnector({
   const commandEntries = () =>
     journal.entries().filter(([key]) => key.startsWith(keyOf("command", "")));
 
+  const needsOperator = () => commandEntries().filter(([, entry]) => entry.state === "UNKNOWN" || entry.needsOperator)
+    .map(([, entry]) => entry.command.commandId);
+
   function sync(options) {
     const run = (syncs.get(journal) ?? Promise.resolve()).then(() => scanCommands(options));
     syncs.set(journal, run.then(() => {}, () => {}));
@@ -543,7 +534,11 @@ export function createConnector({
       if (!["DONE", "UNKNOWN", "REFUSED"].includes(entry.state) &&
           !(entry.state === "APPLYING" && canWait(entry, entry.retryAt)))
         summary.commands.push(await settle(entry.command));
-    await reportSchemas(await announce(summary), summary);
+    if (!guard) await reportSchemas(await announce(summary), summary);
+    else if (await guard.blocked()) {
+      summary.needsOperator = needsOperator();
+      return summary;
+    }
     const budget = () => maxCommands - summary.commands.length;
     const retries = [];
     const fresh = [];
@@ -553,6 +548,7 @@ export function createConnector({
         const previous = journal.get(commandKey(item.commandId));
         const waits = item.retryAfter && Date.parse(item.retryAfter) > clock().getTime();
         if (item.status !== "PENDING" || waits) continue;
+        if (guard && item.accountId !== accountId) throw new Error("Command account mismatch");
         if (!previous) fresh.push(item);
         else if (previous.state === "REFUSED") retries.push(item);
         // Closing the iterator early keeps its cursor before unprocessed work.
@@ -567,12 +563,11 @@ export function createConnector({
     while (budget() > 0 && (fresh.length || retries.length)) {
       const item = (retry ? retries : fresh).shift() ?? (retry ? fresh : retries).shift();
       summary.commands.push(await settle(item));
+      if (guard && (await guard.blocked())) break;
       retry = !retry;
     }
     if (competing) journal.put(turn, { retry });
-    summary.needsOperator = commandEntries()
-      .filter(([, entry]) => entry.state === "UNKNOWN")
-      .map(([, entry]) => entry.command.commandId);
+    summary.needsOperator = needsOperator();
     return summary;
   }
 
