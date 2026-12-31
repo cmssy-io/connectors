@@ -18,7 +18,10 @@ function present(stream, row, now) {
 
 // Offline worker contract. The operator helpers simulate a single authorized
 // manager. GraphQL authentication, revision checks and storage are out of scope.
-export function createFakeCmssy({ hostingMode = "SELF_HOSTED", authorized = STREAMS, workerStreams = authorized, now }) {
+export function createFakeCmssy({
+  hostingMode = "SELF_HOSTED", authorized = STREAMS, workerStreams = authorized, now,
+  workspaceId = "workspace-1", integrationId = "integration-1", accountId = "account-1",
+}) {
   let bindingRevision = 1;
   let fingerprint;
   let access = true;
@@ -33,7 +36,7 @@ export function createFakeCmssy({ hostingMode = "SELF_HOSTED", authorized = STRE
 
   const seal = () => {
     fingerprint = createHash("sha256")
-      .update(JSON.stringify(["workspace-1", "integration-1", bindingRevision, "SANDBOX", "account-1", hostingMode]))
+      .update(JSON.stringify([workspaceId, integrationId, bindingRevision, "SANDBOX", accountId, hostingMode]))
       .digest("hex");
   };
   seal();

@@ -32,11 +32,15 @@ function fixture(t) {
   };
 }
 
-for (const [stream, kind] of [["ORDERS", "order.import"], ["PAYMENTS", "payment.capture"], ["INVENTORY", "stock.adjust"]]) {
-  test(`${kind} survives SIGKILL after acceptance, an early miss and duplicate delivery`, async (t) => {
+for (const [stream, kind, signal = "SIGKILL"] of [
+  ["ORDERS", "order.import"], ["PAYMENTS", "payment.capture"], ["INVENTORY", "stock.adjust"],
+  ["INVENTORY", "stock.adjust", "SIGTERM"],
+]) {
+  test(`${kind} survives ${signal} after acceptance, an early miss and duplicate delivery`, async (t) => {
     const { path, open } = fixture(t);
     const input = { ...effect, kind, scope: { ...scope, stream } };
     const grant = { ...authority, scope: input.scope };
+    const crashLeaseMs = 2_000;
     const source = `
       import { appendFileSync } from "node:fs";
       import { runEffect } from "cmssy-connector-progress/recovery";
@@ -44,22 +48,23 @@ for (const [stream, kind] of [["ORDERS", "order.import"], ["PAYMENTS", "payment.
       const path = process.argv[1];
       const store = await openSqliteProgressStore({ path, requireLease: true });
       await runEffect({
-        ...${JSON.stringify(config)}, store, owner: "crash", ttlMs: 250, effect: ${JSON.stringify(input)},
+        ...${JSON.stringify(config)}, store, owner: "crash", ttlMs: ${crashLeaseMs}, effect: ${JSON.stringify(input)},
         authorize: () => (${JSON.stringify(grant)}),
         async dispatch(request) {
           const receipt = await store.scope(request.scope).receipt(request.operationId);
           if (receipt?.status !== "PENDING") throw Error("missing durable intent");
           appendFileSync(path + ".receiver", JSON.stringify((${proof})(request)) + "\\n");
-          process.kill(process.pid, "SIGKILL");
+          process.kill(process.pid, "${signal}");
         },
       });`;
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", source, path], {
-      cwd: new URL("../", import.meta.url), encoding: "utf8", timeout: 5000,
+      cwd: new URL("../", import.meta.url), env: {}, encoding: "utf8", timeout: 5000,
     });
-    assert.equal(child.signal, "SIGKILL", child.stderr);
+    assert.ifError(child.error); // A runner timeout also sends SIGTERM.
+    assert.equal(child.signal, signal, child.stderr);
     const receiver = () => readFileSync(path + ".receiver", "utf8").trim().split("\n").map(JSON.parse);
     assert.deepEqual(receiver(), [proof(input)], "receiver must record the exact request before the crash");
-    await wait(300);
+    await wait(crashLeaseMs + 50);
     const store = await open();
     const part = store.scope(input.scope);
     let sends = 0;
