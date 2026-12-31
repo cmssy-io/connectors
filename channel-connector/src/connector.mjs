@@ -186,6 +186,21 @@ function engine({
     if (!guard) journal.put(key, { after });
   }
 
+  function matchesDecision({ command, state, leaseUntil }, remote) {
+    const fields = ["commandId", "listingId", "operation", "contractVersion", "assignmentRevision", "listingRevision"];
+    if (remote?.accountId !== accountId || !Number.isSafeInteger(command.attempt) || command.attempt < 0 ||
+        fields.some((field) => command[field] == null || remote[field] !== command[field])) return false;
+    // A claim can fail validation or never arrive. Neither consumes an attempt.
+    if (remote.attempt === command.attempt)
+      return state === "CLAIMING" && remote.leaseUntil === null && ["PENDING", "REJECTED"].includes(remote.status);
+    return remote.attempt === command.attempt + 1 && remote.status !== "PENDING" &&
+      typeof remote.leaseUntil === "string" && Number.isFinite(Date.parse(remote.leaseUntil)) &&
+      (leaseUntil == null || leaseUntil === remote.leaseUntil);
+  }
+
+  const notClaimed = (key, command) =>
+    record(key, { state: "REFUSED", command, attemptedAt: clock().getTime(), reason: "NOT_CLAIMED" });
+
   async function reconcileClaim(key, entry) {
     const { command } = entry;
     if (guard) await guard.authorize(entry);
@@ -196,19 +211,15 @@ function engine({
       if (isOutcomeUnknown(error)) throw error;
       return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
     }
-    if (seen.status === "PENDING" && seen.attempt === command.attempt)
-      return record(key, { state: "REFUSED", command, attemptedAt: clock().getTime(), reason: "NOT_CLAIMED" });
-    if (seen.status === "REJECTED")
-      return record(key, {
-        state: "DONE",
-        command,
-        outcome: "REJECTED",
-        reason: seen.error?.code,
-      });
+    if (matchesDecision(entry, seen)) {
+      if (seen.status === "PENDING") return notClaimed(key, command);
+      if (seen.status === "REJECTED")
+        return record(key, { state: "DONE", command, outcome: "REJECTED", reason: seen.error?.code });
+    }
     return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
   }
 
-  async function claim(key, item) {
+  async function claim(key, item, live) {
     const command = {
       commandId: item.commandId,
       listingId: item.listingId,
@@ -219,9 +230,10 @@ function engine({
       attempt: item.attempt,
     };
     const entry = await record(key, { state: "CLAIMING", command });
+    let permit;
     if (guard) {
       try {
-        await guard.authorize(entry);
+        permit = await guard.authorize(entry);
       } catch (error) {
         const refused = await record(key, {
           state: "REFUSED", command, reason: error.code, attemptedAt: clock().getTime(), needsOperator: true,
@@ -230,6 +242,8 @@ function engine({
         throw error;
       }
     }
+    if ((live && !(await live())) || (permit && !(clock().getTime() < permit.deadlineMs)))
+      return notClaimed(key, command);
     let claimed;
     try {
       claimed = await listings.claimCommand({
@@ -269,13 +283,14 @@ function engine({
         throw new Error("No unresolved command");
       const remote = await listings.command({ accountId, commandId });
       const { command } = previous;
-      const fields = ["commandId", "listingId", "operation", "contractVersion", "assignmentRevision", "listingRevision"];
-      if (remote?.accountId !== accountId || command.commandId !== commandId ||
-          fields.some((field) => command[field] == null || remote[field] !== command[field]) ||
-          !Number.isSafeInteger(command.attempt) || remote.attempt !== command.attempt + 1 ||
-          (previous.leaseUntil != null && remote.leaseUntil !== previous.leaseUntil))
+      if (command.commandId !== commandId || !matchesDecision(previous, remote))
         throw new Error("Operator decision belongs to a different command");
-      if (!["SUCCEEDED", "REJECTED"].includes(remote.status) || !current()) return "UNKNOWN";
+      if (!current()) return "UNKNOWN";
+      if (remote.status === "PENDING") {
+        await notClaimed(key, command);
+        return "NOT_CLAIMED";
+      }
+      if (!["SUCCEEDED", "REJECTED"].includes(remote.status)) return "UNKNOWN";
       await record(key, { state: "DONE", command, outcome: remote.status });
       return remote.status;
     });
@@ -396,10 +411,19 @@ function engine({
     });
   }
 
-  async function send(key, entry) {
+  async function send(key, entry, live) {
     const { command, report, reason } = entry;
+    // A PAUSE stops intake but drains a write that already happened. A lost
+    // session throws instead and must leave the exact report for readback.
+    let polling = false;
     try {
-      if (guard) await guard.authorize(entry, budgetFor(entry).deadlineMs);
+      const permit = guard && await guard.authorize(entry, budgetFor(entry).deadlineMs);
+      if (live) {
+        polling = true;
+        await live();
+        polling = false;
+      }
+      if (permit && !(clock().getTime() < permit.deadlineMs)) return entry;
       const receipt = await reportCommand(cmssy, accountId, entry);
       if (receipt?.commandId !== command.commandId || receipt.accountId !== accountId ||
           receipt.listingId !== command.listingId)
@@ -410,7 +434,7 @@ function engine({
       if (receipt.status !== report.outcome)
         throw new Error("Inconsistent command receipt status");
     } catch (error) {
-      if (isOutcomeUnknown(error)) throw error;
+      if (polling || isOutcomeUnknown(error)) throw error;
       return record(key, {
         state: "UNKNOWN",
         command,
@@ -428,12 +452,12 @@ function engine({
 
   async function advance(key, item, live) {
     let entry = journal.get(key);
-    if (!entry || entry.state === "REFUSED") entry = await claim(key, item);
+    if (!entry || entry.state === "REFUSED") entry = await claim(key, item, live);
     else if (entry.state === "CLAIMING") entry = await reconcileClaim(key, entry);
     if (entry.state === "CLAIMED") entry = await apply(key, entry, live);
     else if (entry.state === "APPLYING") entry = await reconcileWrite(key, entry);
     if (entry.state === "APPLIED") entry = await readback(key, entry);
-    if (entry.state === "REPORTING") entry = await send(key, entry);
+    if (entry.state === "REPORTING") entry = await send(key, entry, live);
     if (guard && entry.state === "REPORTED") {
       try {
         await guard.finish(entry);

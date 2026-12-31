@@ -55,13 +55,21 @@ export function createLifecycle({ connector, ...session }) {
     } catch (error) {
       // The session is gone: nothing may be reported as a sample.
       if (lost) throw lost;
-      if (!isOutcomeUnknown(error)) return failed(FAILURES[error.code] ?? "FAILED");
-      // No answer is a plain outage only while no command is past its claim.
+      // Even a clear refusal can belong to a read after an unsettled write.
       if (connector.unresolved().length || connector.inFlight()) throw unknown();
+      if (!isOutcomeUnknown(error)) return failed(FAILURES[error.code] ?? "FAILED");
       return failed("UNAVAILABLE");
     }
     if (summary.needsOperator.length && connector.unresolved().length) throw unknown();
     const { announced, categories, schemas, commands } = summary;
+    const inFlight = connector.inFlight();
+    if (inFlight) {
+      // PAUSE can park a claim before dispatch. The runtime drops this
+      // interrupted sample and acknowledges the pause on its next turn.
+      const paused = worker.state().view.command?.action === "PAUSE";
+      if (!paused || commands.filter(({ state }) => state === "CLAIMED").length !== inFlight) throw unknown();
+      return failed("FAILED");
+    }
     // A refused command is still queued: it is a failed sample, never a change.
     const refused = commands.find(({ state }) => state === "REFUSED");
     if (refused) return failed(FAILURES[refused.reason] ?? "FAILED");
@@ -90,7 +98,7 @@ export function createLifecycle({ connector, ...session }) {
       for (const commandId of await connector.pending()) {
         if (!current()) return null;
         const decided = await connector.refreshDecision(commandId, current).catch(() => "UNKNOWN");
-        if (!["SUCCEEDED", "REJECTED"].includes(decided)) open += 1;
+        if (!["SUCCEEDED", "REJECTED", "NOT_CLAIMED"].includes(decided)) open += 1;
       }
       return open;
     } finally {

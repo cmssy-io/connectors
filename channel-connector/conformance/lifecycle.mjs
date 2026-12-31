@@ -301,6 +301,17 @@ export function defineLifecycleConformance({ createLifecycle }) {
       assert.ok(!world.points.includes("cmssy.openCommands:before", world.points.lastIndexOf(point)));
     });
 
+    for (const [point, remote, sends] of [
+      ["connector.claiming", "PENDING", 0],
+      ["connector.reporting", "CLAIMED", 1],
+    ]) it(`a lost session at ${point} prevents the next command mutation`, async () => {
+      const { world, life, commandId } = await running();
+      world.at(point, () => { world.time.ms += 90_001; });
+      await assert.rejects(life.turn(), { code: "LEASE_EXPIRED" });
+      assert.equal(world.command(commandId), remote);
+      assert.equal(world.writes, sends);
+    });
+
     it("the command deadline can expire during the final runtime poll", async () => {
       const { world, life } = await running();
       world.at("cmssy.command:after", () => {
@@ -392,10 +403,14 @@ export function defineLifecycleConformance({ createLifecycle }) {
         first.then(() => assert.fail("RECOVER completed without starting the readback.")),
         sleep(1500, undefined, { ref: false }).then(() => assert.fail("RECOVER did not start the readback.")),
       ]);
+      const calls = world.runtime.calls.length;
       const second = life.turn();
       await sleep(20);
+      const duringRead = world.runtime.calls.length;
       release();
       await Promise.all([first, second]);
+      assert.equal(duringRead, calls, "The second turn polled while RECOVER was reading.");
+      assert.ok(world.runtime.calls.length > calls, "The queued turn never ran.");
       assert.equal(most, 1, "A second turn read back beside the first.");
     });
 
@@ -406,10 +421,17 @@ export function defineLifecycleConformance({ createLifecycle }) {
       const short = world.boot({ leaseMs: 40 });
       await short.claim();
       world.request("RECOVER");
-      await Promise.race([
-        short.turn(),
-        sleep(1500, undefined, { ref: false }).then(() => assert.fail("A readback that never answers held the turn past the lease.")),
-      ]);
+      let timeout;
+      try {
+        await Promise.race([
+          short.turn(),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("A readback held the turn past the lease.")), 1500);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
       assert.equal(world.operator().command.action, "RECOVER", "An unread command was acknowledged.");
     });
 
