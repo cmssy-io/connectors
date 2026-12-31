@@ -23,6 +23,8 @@ See [Conformance](./conformance/README.md) to test another marketplace adapter.
 
 [Withdrawal evidence contract v1](./WITHDRAWAL.md) ([po polsku](./WITHDRAWAL.pl.md)) defines the proof a server needs before it moves stock between offers. `npm run withdrawal` walks its fixtures offline. A key-only connector needs no change and gets no automatic transfer.
 
+[Stock source rehearsal](./STOCK-PILOT.md) ([po polsku](./STOCK-PILOT.pl.md)) compares independent counts with marketplace quantities. Run `npm run stock:pilot` offline to replay sales and physical returns after an outage.
+
 ## Connect a workspace
 
 The hosted `listing` API is available across workspaces. Each integration needs explicit permissions. If the `listing` field is absent, the API is incompatible. A present field does not imply access. Use a separate empty test workspace. Create a new sales account for `demo-market` / `seller-1` and grant the same integration sales import and listing access. Sync replaces its declaration and full category catalog. Keep real accounts separate.
