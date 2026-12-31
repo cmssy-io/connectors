@@ -127,7 +127,7 @@ export function createFakeCmssy({ hostingMode = "SELF_HOSTED", authorized = STRE
       if (!Array.isArray(streams) || !streams.every(validSample) ||
         new Set(streams.map((row) => row.stream)).size !== streams.length) reject("INVALID_SAMPLE");
       if (!OBSERVED.includes(next) || !counter(count) || typeof ack !== "boolean" ||
-        (state.unknown && next !== "UNKNOWN") || (next === "PAUSED" && count > 0) ||
+        (state.unknown && next !== "UNKNOWN") || (next === "PAUSED" && (count > 0 || desired !== "PAUSED")) ||
         (next === "DRAINING" && (!count || desired !== "PAUSED")) ||
         (next === "RUNNING" && desired !== "RUNNING")) reject("INVALID_REPORT");
       if (ack) {

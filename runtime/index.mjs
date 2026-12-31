@@ -86,6 +86,7 @@ function validReport(report, view, uncertain) {
     streamList(streams) && [...streams].every((sample) => validSample(sample, view.enabled)) &&
     new Set(streams.map((sample) => sample.stream)).size === streams.length &&
     (observed !== "PAUSED" || inFlight === 0) &&
+    (ack || observed !== "PAUSED" || view.desired === "PAUSED") &&
     (observed !== "DRAINING" || (inFlight > 0 && view.desired === "PAUSED")) &&
     (observed !== "RUNNING" || view.desired === "RUNNING") &&
     (!uncertain || observed === "UNKNOWN") && (!ack || ackable(report, view));

@@ -104,7 +104,7 @@ The view holds no operator or customer information. `command` is `null` when not
 
 - `version` is the current command version from the last view.
 - `streams` lists completed checks only; `[]` is a heartbeat. `changed: true` is valid only with `SUCCESS`. `backlog` is a non-negative count or `null`. A sample carries nothing else: no identifiers, payloads or error text from the provider.
-- `PAUSE` stops intake at once. With effects outstanding report `DRAINING` and do not acknowledge; report `PAUSED` only at `inFlight: 0`.
+- `PAUSE` stops intake at once. With effects outstanding report `DRAINING` and do not acknowledge; report `PAUSED` only when `desired` is `PAUSED` and `inFlight` is zero. Drain and stop without samples if stream access has been removed.
 - `ack: true` requires `observed` equal to `desired` with `inFlight: 0`. The one exception: `RECOVER` requires `observed: "UNKNOWN"` and zero in flight.
 - `SYNC_NOW` may be acknowledged only after an actual run for that command. Include one sample for each enabled stream in the same acknowledgement. A run that changed nothing counts.
 - `RECOVER` asks for readback and reconciliation only. It dispatches nothing and does not clear `UNKNOWN`.

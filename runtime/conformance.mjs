@@ -313,6 +313,7 @@ export function runtimeConformance(label, open) {
       heartbeat({ observed: "RUNNING", streams: "ORDERS" }),
       heartbeat({ observed: "RUNNING", note: "token=abc" }),
       heartbeat({ observed: "IDLE" }),
+      heartbeat({ observed: "PAUSED" }),
       heartbeat({ observed: "RUNNING", streams: [sample("ORDERS"), sample("ORDERS")] }),
       heartbeat({ observed: "RUNNING", streams: Array(1) }),
       heartbeat({ observed: "DRAINING", inFlight: 1 }),
@@ -322,7 +323,7 @@ export function runtimeConformance(label, open) {
       heartbeat({ observed: "RUNNING", ack: true }),
       undefined,
     ];
-    assert.equal(refused.length, 19);
+    assert.equal(refused.length, 20);
     for (const report of refused)
       await assert.rejects(worker.report(report), { code: "INVALID_REPORT" }, `Accepted ${JSON.stringify(report)}`);
     assert.equal(cmssy.calls.length, before, "A refused report reached the transport.");
