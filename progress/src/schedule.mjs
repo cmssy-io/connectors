@@ -81,7 +81,7 @@ export async function openSchedule({ db, now = Date.now, random = Math.random })
     return Math.ceil(cap * (0.5 + random() / 2));
   }
 
-  async function step({ workerFor, check }) {
+  async function step({ workerFor, check, work }) {
     const at = now();
     const row = await rows.findOneAndUpdate(
       { retired: { $ne: true }, dueAt: { $lte: at }, retryAt: { $lte: at }, leaseUntil: { $lte: at } },
@@ -98,6 +98,11 @@ export async function openSchedule({ db, now = Date.now, random = Math.random })
     let failed = false;
     let retryAt = 0;
     let expired = false;
+    const probing = !!work && row.failures >= 3;
+    let failedStream = null;
+    let reconcile = !!work && !probing && row.turns >= 7;
+    let halt = false;
+    let resumeAfter = null;
     let checked = 0;
     let view;
     try {
@@ -106,14 +111,26 @@ export async function openSchedule({ db, now = Date.now, random = Math.random })
       view = await worker.runOnce(async stream => {
         if (now() >= row.leaseUntil) fail("LEASE_LOST");
         full ||= !row.completedStreams?.includes(stream);
-        const sample = await check({ fingerprint, stream, full, limit: 50 });
+        const input = { fingerprint, stream, full, limit: 50 };
+        const live = () => {
+          const state = worker.state();
+          if (state.stopped || state.uncertain || state.view?.fingerprint !== fingerprint ||
+              now() >= row.leaseUntil) fail("LEASE_LOST");
+        };
+        reconcile ||= !!work && worker.state().view.command?.action === "SYNC_NOW";
+        const sample = work && !reconcile ? await work(row, input, live) : await check(input);
         const { result, changed, backlog: remaining, retryAfterMs = 0, cursorExpired = false } = sample;
         if (!Number.isSafeInteger(retryAfterMs) || retryAfterMs < 0 ||
             !Number.isSafeInteger(now() + retryAfterMs)) fail("INVALID_RETRY");
         checked++;
-        if (retryAfterMs) retryAt = Math.max(retryAt, now() + retryAfterMs);
+        if (retryAfterMs) {
+          halt = true;
+          if (result === "SUCCESS") resumeAfter = stream;
+          retryAt = Math.max(retryAt, now() + retryAfterMs);
+        }
         expired ||= cursorExpired === true;
         failed ||= result !== "SUCCESS" && cursorExpired !== true;
+        if (result === "UNAVAILABLE" || result === "RATE_LIMITED") failedStream = stream;
         backlog ||= remaining > 0;
         unknownBacklog ||= remaining === null;
         // A runtime ack can succeed just before the process dies. Make
@@ -127,7 +144,7 @@ export async function openSchedule({ db, now = Date.now, random = Math.random })
           if (!stored.matchedCount) fail("LEASE_LOST");
         }
         return { result, changed, backlog: remaining };
-      }, { stopOnRateLimit: true });
+      }, { resumeAfter: row.resumeAfter, halt: () => halt, stopOnRateLimit: true, priority: !!work, probe: probing ? row.failedStream : null });
     } catch (error) {
       await finish(row, { dueAt: now(), retryAt: Math.max(retryAt, now() + delay(row.failures)), failures: row.failures + 1 });
       throw error;
@@ -136,9 +153,13 @@ export async function openSchedule({ db, now = Date.now, random = Math.random })
     const complete = !view.unknown && view.desired === "RUNNING" && checked > 0 && checked === view.enabled.length;
     const retry = failed || (full && expired) || view.unknown;
     if (retry) retryAt = Math.max(retryAt, time + delay(row.failures));
+    if (failedStream && work && row.failures >= 2) retryAt = Math.max(retryAt, time + 60_000);
     const caughtUp = complete && !failed && !expired && !backlog && !unknownBacklog;
     await finish(row, {
-      dueAt: time + (complete && (backlog || expired) ? 0 : ORDER_INTERVAL),
+      dueAt: time + ((complete && (backlog || expired)) || (work && failedStream) ||
+        ((halt || reconcile || probing) && checked > 0) ? 0 : ORDER_INTERVAL),
+      turns: reconcile ? 0 : (row.turns ?? 0) + 1,
+      failedStream, resumeAfter,
       fullAt: expired ? 0 : full && caughtUp ? time + FULL_INTERVAL : row.fullAt,
       ...(caughtUp ? { completedStreams: view.enabled } : {}),
       retryAt, failures: retry ? row.failures + 1 : 0,

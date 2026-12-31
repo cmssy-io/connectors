@@ -212,3 +212,38 @@ Use `openSchedule({ db })` from `cmssy-connector-progress/schedule` on a private
 5. A newly enabled stream starts with a full cycle. A null backlog cannot complete a full scan. Continue the same full checkpoint while pages remain. On a lost cursor report INVALID_DATA with cursorExpired true to start a new full cycle. At zero backlog the next incremental check is due in 15 s, with an hourly full pass. RATE_LIMITED stops the rest of the turn. New wakes cannot shorten a cooldown. `schedule.status(fingerprint)` returns operational timing, without the claim token or deduplication history.
 
 This is a worker library. It does not expose a public route, install a timer or change Render, Cmssy or marketplace settings.
+
+### Priority work for managed sessions
+
+Use `openPriorityQueue({ client, dbName, verifyResolution })` from
+`cmssy-connector-progress/priority` instead of opening a second scheduler.
+The Mongo client must support transactions. Use a single private runtime pool
+and the registration, retirement, webhook and control loop described above.
+
+After authenticating a source event and persisting its immutable payload in
+the host journal, await `queue.enqueue(fingerprint, item)` before acknowledging
+receipt. Reuse an opaque id on redelivery. Never send buyer data or secrets.
+
+- Orders, payments and refunds use `{ stream, id }`. Each id remains distinct.
+- Inventory and listings add `{ listing, revision, zero }`. Use increasing
+  positive revisions per binding, listing and stream. Only inventory withdrawals
+  may set zero. A newer increase cannot supersede a pending withdrawal.
+- A false return means a duplicate or stale snapshot. A conflict requires review.
+
+Call `queue.step({ workerFor, check, deliver })`. The usual check reads a bounded
+page. Every eighth busy turn and manual sync reserve a read pass. A delivery
+receives `{ fingerprint, item }` and returns `{ result, changed, retryAfterMs? }`.
+Look up the exact source revision and use the existing progress journal,
+authorization, current stock allocation and write leases at dispatch. Never
+treat the queue claim alone as permission to write or increase inventory.
+
+Only return UNAVAILABLE or RATE_LIMITED for a known safe retry. They stop the
+turn. After three failures the controller waits at least a minute before one
+probe. Throw for an ambiguous outcome. Use `queue.inspect(fingerprint, stream,
+id)` to check a reference. REVIEW and orphaned RUNNING records are never sent
+again automatically. After runtime recovery, call `queue.resolve(fingerprint,
+stream, id)` on a drained binding. The trusted verifyResolution callback must
+check a terminal receipt for this binding and operation plus clearance to
+release dependent work. Return APPLIED or REJECTED only with proof. The
+latter closes this reference without replay. Retain the journal and queue
+identities together throughout the replay horizon.

@@ -9,6 +9,7 @@
     ".": "./src/index.mjs",
     "./conformance": "./conformance/suite.mjs",
     "./conformance/lease": "./conformance/lease.mjs",
+    "./priority": "./src/priority.mjs",
     "./schedule": "./src/schedule.mjs",
     "./recovery": "./src/recovery.mjs",
     "./sqlite": "./src/sqlite.mjs"
