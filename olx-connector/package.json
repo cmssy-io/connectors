@@ -14,6 +14,7 @@
     "disconnect": "node --env-file-if-exists=.env src/cli.mjs disconnect",
     "orders": "node --env-file-if-exists=.env src/cli.mjs orders",
     "lifecycle": "node src/lifecycle.mjs",
+    "test:adoption": "node --test --test-concurrency=1 test/adoption*.test.mjs",
     "contract": "node test/check-schema.mjs",
     "browser": "playwright test test/login.spec.mjs --workers=1",
     "typecheck": "tsc --allowJs --noEmit --target es2023 --module nodenext --types node --skipLibCheck src/*.mjs test/*.mjs"

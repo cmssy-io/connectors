@@ -49,6 +49,24 @@ Zatrzymaj wszystkie procesy korzystające ze starego dziennika. Odwołaj stare u
 
 Lokalne sesje trafiają do `.state/credentials.sqlite`. Chroń katalog prawami 700 i wyklucz go z eksportu stanu. Magazyn rozdziela sesje według workspace’u, integracji, konta Cmssy, sprzedawcy, aplikacji, serwera Cmssy i adresu powrotu. Obsługiwane są wyłącznie `olx-pl` i `PRODUCTION`. Przed zmianą powiązania rozłącz starą sesję. Po zmianie autoryzuj nową. Host używający `createSession` przekazuje własny [magazyn](../credentials/) i dane klienta z menedżera sekretów. Nie przekazuj kluczy do Cmssy ani do przeglądarki.
 
+## Przejęcie istniejących ogłoszeń - próba offline
+
+Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.
+
+[Symulator](src/adoption.mjs) przygotowuje plan jednej operacji na całym wyborze. Przed zatwierdzeniem pokaż liczbę zmian, wyjątki, koszt i przekroczone limity. Zatwierdzenie dotyczy dokładnie tej wersji planu. W czasie pracy pokazuj liczniki `done`, `skipped`, `review` i `pending`. Wznawiaj z ostatniego zapisanego stanu. Funkcja `onCheckpoint` musi utrwalić aktualną wersję przed powrotem. W teście nie ma trwałej bazy ani mechanizmu naliczania opłat.
+
+| Operacja | Co sprawdza próba | Co trzeba potwierdzić przed uruchomieniem |
+| --- | --- | --- |
+| Cena i treść | Osobne operacje, zmiana tylko wybranych pól. Nieznany status zatrzymuje zmianę. | Pełny dokument aktualizacji OLX, obowiązkowe pola i zachowanie innych zmian sprzedawcy. Nie zakładaj warunkowego zapisu po numerze wersji. |
+| Wycofanie | Dwa kolejne świeże odczyty zera. Oddzielny odczyt widoczności po wycofaniu. | Dezaktywacja aktywnego ogłoszenia i odczyt jego statusu. Samo wyzerowanie ilości Przesyłek nie potwierdza wycofania. |
+| Wznowienie | Tylko własne, potwierdzone wycofanie regułą, nowszy dodatni stan z tego samego źródła i zerowy koszt. | Przyczyna wyłączenia, uprawnienie do aktywacji i bieżąca dostępność pakietu. Surowe `removed_by_user` nie identyfikuje autora zmiany. |
+| Przesyłki OLX | Zgoda konta, kategoria, cena, gabaryty, świeży zapas i znany koszt. | Ustawienia dostawy, przewoźnik, możliwość zmiany dostawy na konkretnym ogłoszeniu i ponowna wycena. |
+| Zakończenie | Osobna decyzja operatora. Brak automatycznego wznowienia. | Sprawdź dozwolone komendy dla bieżącego statusu. Nie zastępuj zakończenia trwałym usunięciem. |
+
+W symulatorze można kontrolować wersję i potwierdzenia. W prawdziwym adapterze brak pewnego wyniku wymaga odczytu i wyjaśnienia przed kolejną próbą. Po cofnięciu uprawnień przerwij pracę. Nie rozsyłaj tysięcy żądań naraz. [OLX podaje limit](https://developer.olx.pl/docs/faq) 4500 żądań na IP w 5 minut i 30 minut blokady po przekroczeniu. Współdziel budżet pomiędzy kontami. Sam kod 403 nie rozstrzyga przyczyny.
+
+Przed podłączeniem sprzedawcy porównaj [operacje na ogłoszeniach i dostawie](https://developer.olx.pl/api/doc) oraz [synchronizację statusów](https://developer.olx.pl/docs/status-synchronization) z uprawnieniami zatwierdzonej aplikacji. Masowa akcja w panelu oznacza serię operacji. Ta próba nie potwierdza dostępności zapisów w OLX.
+
 ## Granice pilota
 
 - Wzorzec uruchomienia znajduje się w [fixture.mjs](src/fixture.mjs). Profil testowy, kategoria, słownik atrybutów, stawka VAT i warunki przyjęcia zamówień są danymi syntetycznymi. Przed podłączeniem sprzedawcy pobierz wymagania dla jego kategorii. Potwierdź dane kontaktowe, lokalizację, obowiązki GPSR, dostępność Przesyłek i pakiety. Nie publikuj testowych ogłoszeń na koncie klienta.
