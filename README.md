@@ -7,6 +7,7 @@ Run marketplace adapters outside Cmssy. The shared engine uses the Commerce API 
 - [Allegro Sandbox](./allegro-connector/README.md) covers orders, payments, refunds and inventory. The [listing adapter](./allegro-connector/CHANNEL.md) uses the shared engine.
 
 - [Credential storage](./credentials/README.md) isolates grants per installation. Upgrades require a new login. Read the migration instructions for your adapter before restarting it.
+- [Device authorization service](./device-auth/README.md) connects an Allegro Sandbox seller for Cmssy Core over a private route. Read-only scopes, its own vault, no production.
 - [Installation contract](./CONTRACT.md) and [operational progress](./progress/README.md) cover offline recovery.
 
 ## Run locally

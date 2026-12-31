@@ -65,6 +65,7 @@ Rotation:
 ## Stores
 
 - SQLite: absolute path to a file owned by you with mode `0600` in a directory only you can write; created if missing. No symlinks, hard links, URIs or `:memory:`.
+- `secureFile(filename)` applies the same file rules to another private SQLite file kept beside the vault and returns its resolved path.
 - MongoDB: pass a connected client and a database name. Needs a replica set (majority writes and reads). `close()` detaches the store and leaves the client open.
 
 ## Limits
