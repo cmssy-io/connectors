@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 
 // Each mutant breaks one guard of the worker client in a throwaway copy; the suite must turn red for it.
 const MUTANTS = [
+  ["usage defaults off", "meterUsage = false", "meterUsage = true"],
+  ["usage boolean only", 'typeof meterUsage !== "boolean" || ', ""],
+  ["usage on invalid results", 'await report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams }, usage);', 'await report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams });'],
+  ["usage on SYNC_NOW", 'view.command?.action === "SYNC_NOW" && usage.length', "false"],
+  ["usage on completed checks", "ack: start.command !== null, streams }, usage);", "ack: start.command !== null, streams });"],
+  ["usage on uncertain checks", "return report({ observed: \"UNKNOWN\", inFlight: 1, ack: false, streams }, usage);", "return report({ observed: \"UNKNOWN\", inFlight: 1, ack: false, streams });"],
   ["errors fail closed", '"errors" in data', "false"],
   ["envelope whitelist", 'if (!exact(data, ["integration"]) || !exact(data.integration, [field]))', "if (!data?.integration || !(field in data.integration))"],
   ["view field whitelist", 'exact(view, ["command", "desired", "enabled", "fingerprint", "generation", "unknown", "version"]) &&', "view != null &&"],
@@ -55,7 +61,7 @@ const MUTANTS = [
   ["intake closed during a pass", "&& !busy &&", "&&"],
   ["streams frozen", "Object.freeze(next.enabled);", ""],
   ["command frozen", "Object.freeze(next.command);", ""],
-  ["runOnce reports UNKNOWN", 'return report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams });', "continue;"],
+  ["runOnce reports UNKNOWN", 'return report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams }, usage);', "continue;"],
   ["runOnce persists intent", 'await heartbeat("RUNNING", 1);', ""],
   ["runOnce serializes checks", "exclusive(() => pass(check))", "pass(check)"],
   ["runOnce checks PAUSE between streams", "if (view.version !== start.version)", "if (false)"],

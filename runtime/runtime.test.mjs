@@ -324,3 +324,81 @@ test("a worker missing stream grants can only confirm the stop", async () => {
   assert.equal((await worker.report(stop)).command, null);
   await assert.rejects(worker.poll(), { code: "TRANSPORT_FAILED" });
 });
+
+test("opt-in worker metering counts completed and uncertain checks but never heartbeats", async () => {
+  const { cmssy, clock } = open("MANAGED");
+  const worker = createRuntimeWorker({
+    execute: cmssy.execute, fingerprint: cmssy.fingerprint, now: () => clock.ms, meterUsage: true,
+  });
+  await worker.claim();
+  cmssy.operator.request({
+    fingerprint: cmssy.fingerprint, expectedVersion: 0, requestId: REQUEST,
+    action: "RESUME", streams: ["ORDERS"],
+  });
+  await worker.runOnce(() => {
+    clock.ms += 15;
+    return { result: "SUCCESS", changed: false, backlog: 0 };
+  });
+  await worker.runOnce(() => {
+    clock.ms += 11;
+    throw new Error(SECRET);
+  });
+  const reports = cmssy.calls.filter(({ field }) => field === "reportRuntime")
+    .map(({ variables }) => variables.input);
+  assert.deepEqual(reports.map((r) => r.usage?.length), [undefined, 1, undefined, 1]);
+  const samples = reports.flatMap((r) => r.usage ?? []);
+  assert.equal(new Set(samples.map((s) => s.operationId)).size, 2);
+  assert.deepEqual(samples.map(({ operationId, ...rest }) => {
+    assert.match(operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    return rest;
+  }), [15, 11].map((workerMs) => ({ stream: "ORDERS", attempt: 1, workerMs })));
+  assert.equal(reports.at(-1).observed, "UNKNOWN");
+  assert.ok(!JSON.stringify(reports).includes(SECRET));
+});
+
+async function meterFixture(options) {
+  const { cmssy, clock } = open("MANAGED");
+  const worker = createRuntimeWorker({
+    execute: cmssy.execute, fingerprint: cmssy.fingerprint, now: () => clock.ms, ...options,
+  });
+  await worker.claim();
+  cmssy.operator.request({
+    fingerprint: cmssy.fingerprint, expectedVersion: 0, requestId: REQUEST,
+    action: "RESUME", streams: ["ORDERS", "PRODUCTS"],
+  });
+  const samples = () => cmssy.calls.flatMap(({ variables }) => variables.input?.usage ?? []);
+  return { cmssy, worker, samples, clock };
+}
+
+test("usage defaults off and a string cannot turn it on", async () => {
+  await assert.rejects(meterFixture({ meterUsage: "false" }), { code: "INVALID_CONFIG" });
+  const { worker, samples } = await meterFixture();
+  await worker.runOnce(() => ({ result: "SUCCESS", changed: false, backlog: 0 }));
+  assert.deepEqual(samples(), []);
+});
+
+test("each stream keeps its own attempt on invalid results, without invalid fields", async () => {
+  const { worker, samples, clock } = await meterFixture({ meterUsage: true });
+  await assert.rejects(worker.runOnce((stream) => {
+    clock.ms += 9;
+    if (stream === "PRODUCTS") return { unexpected: SECRET };
+    return { result: "SUCCESS", changed: false, backlog: 0 };
+  }), { code: "INVALID_REPORT" });
+  assert.deepEqual(samples().map((s) => s.stream), ["ORDERS", "PRODUCTS"]);
+  assert.equal(new Set(samples().map((s) => s.operationId)).size, 2);
+  assert.ok(!JSON.stringify(samples()).includes(SECRET));
+});
+
+test("a new SYNC_NOW keeps the interrupted pass cost separate from its acknowledgement", async () => {
+  const { cmssy, worker, samples } = await meterFixture({ meterUsage: true });
+  const ok = () => ({ result: "SUCCESS", changed: false, backlog: 0 });
+  await worker.runOnce(ok);
+  const result = await worker.runOnce(() => {
+    cmssy.operator.request({
+      fingerprint: cmssy.fingerprint, expectedVersion: 1, action: "SYNC_NOW", requestId: WORKER,
+    });
+    return ok();
+  });
+  assert.equal(result.command?.action, "SYNC_NOW");
+  assert.deepEqual(samples().map((s) => s.stream), ["ORDERS", "PRODUCTS", "ORDERS"]);
+});
