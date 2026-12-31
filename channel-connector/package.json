@@ -11,6 +11,7 @@
     "sync": "node --env-file-if-exists=.env scripts/sync.mjs",
     "test": "node --experimental-sqlite --test test/*.test.mjs conformance/*.test.mjs",
     "conformance": "node --test conformance/*.test.mjs",
+    "stock:pilot": "node scripts/stock-pilot.mjs",
     "withdrawal": "node scripts/withdrawal.mjs",
     "withdrawal:mutants": "node scripts/withdrawal-mutants.mjs"
   }
