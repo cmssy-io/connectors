@@ -16,6 +16,16 @@ export function parseTap(output) {
   return { total, pass, tests };
 }
 
+// CUTOVER_MUTANTS words select by test key (reboot, drift, ...) or by label fragment. A word that selects nothing
+// is an error: a typo or a renamed key must never turn into a sweep that runs zero mutants and passes.
+export function selectMutants(mutants, words, keyOf) {
+  if (!words.length) return mutants;
+  const hit = (word) => mutants.filter(([label, pattern]) => keyOf(pattern) === word || label.includes(word));
+  const empty = words.filter((word) => !hit(word).length);
+  if (empty.length) throw new Error(`CUTOVER_MUTANTS selects no mutant: ${empty.join(", ")}`);
+  return mutants.filter((m) => words.some((word) => hit(word).includes(m)));
+}
+
 export function classify(output, { count, names }) {
   const { total, pass, tests } = parseTap(output);
   if (total < 0 || pass < 0) return { verdict: "CRASHED", detail: "no test summary" };

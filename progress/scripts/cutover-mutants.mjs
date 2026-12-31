@@ -5,13 +5,13 @@ import os from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { classify, parseTap } from "./cutover-verdict.mjs";
+import { classify, parseTap, selectMutants } from "./cutover-verdict.mjs";
 
 // Offline: each mutant breaks one cutover guard in a throwaway copy and only the test aimed at it runs.
 // A mutant counts as KILLED only when that focused run has the baseline test count and every failure is an
 // assertion (see cutover-verdict.mjs). A crash, a load error or a stray test is reported, never counted as a kill.
 // Run all:    node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs
-// Run a few:  CUTOVER_MUTANTS=reboot,drift node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs
+// Run a few (test key or label fragment; an unknown word fails):  CUTOVER_MUTANTS=reboot,drift node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs
 const FILE = "scripts/cutover.mjs";
 const TEST = "test/sqlite-cutover.test.mjs";
 const T = {
@@ -19,7 +19,7 @@ const T = {
   prior: "^a prior unknown", readback: "^failed readback", bind: "^evidence binding", late: "^a write that lands", seller: "^seller, workspace",
   scope: "^scope identity", refs: "^credential references", handoff: "^handoff refuses", rebuild: "^machine reconstruction", flight: "^in-flight work",
   exclusive: "^exclusive transfer", ambiguous: "^ambiguous transfers", preblock: "^pre-existing blocks", drift: "^drift:", activation: "^activation failure",
-  rollback: "^rollback restores",
+  rollback: "^rollback restores", destination: "^destination:", partial: "^partial boot", enable: "^enable:", cloudrefresh: "^cloud refresh", logcodes: "^the log carries",
 };
 // [label, test, from, to]: `from` must match exactly once.
 const MUTANTS = [
@@ -32,8 +32,9 @@ const MUTANTS = [
   ["old owner lease check", T.handoff, 'throw error.code === "LEASE_HELD" ? new CutoverError("WRITER_ALIVE") : error;', "throw error;"],
   ["seal source", T.cutover, 'if (mode !== "BLOCKED") await part.block(', "if (false) await part.block("],
   ["credential refs", T.refs, 'if (bad) throw new CutoverError("CREDENTIAL_REF_MISSING", bad);', ""],
-  ["credential refs: unexpected extra", T.refs, " + present.filter((ref) => !REQUIRED_REFS.includes(ref)).length", ""],
-  ["credential refs: both required", T.refs, "REQUIRED_REFS.filter((ref) => !present.includes(ref) || !hasRef(ref)).length", "present.filter((ref) => !hasRef(ref)).length"],
+  ["credential refs: unexpected extra", T.refs, "let bad = present.filter((ref) => !REQUIRED_REFS.includes(ref)).length;", "let bad = 0;"],
+  ["credential refs: both required", T.refs, "!present.includes(ref) || !(await resolves(hasRef, ref))", "!(await resolves(hasRef, ref))"],
+  ["credential refs: only literal true resolves", T.refs, "=== true;\nasync function checkRefs", "!== undefined;\nasync function checkRefs"],
   ["fidelity digest", T.late, "if (contentDigest(snapshot) !== sealed) throw", "if (false) throw"],
   ["evidence fingerprint", T.readback, "evidence.fingerprint === receipt.fingerprint && ", ""],
   ["evidence kind", T.readback, " && evidence.kind === receipt.kind", ""],
@@ -56,18 +57,19 @@ const MUTANTS = [
   ["scope checked before sealing", T.scope, "    checkScopes(snapshot, env.expected);\n", ""],
   ["start gate on the source", T.reboot, "    assertActive(this.path); // durable, source-level: a lost LaunchAgent marker does not matter\n", ""],
   ["send gate on the source", T.send, "      assertActive(this.path);\n      const part", "      const part"],
-  ["replay never re-dispatches", T.replay, "      if (!begun.created) return; // replay: the stored receipt answers, nothing is dispatched twice\n", ""],
+  ["replay never re-dispatches", T.replay, "      if (!begun.created) return begun.receipt; // replay: the stored receipt answers, nothing is dispatched twice\n", ""],
   ["stale fence retry limited to stale codes", T.activation, "if (!STALE.has(error.code)) throw error;", ""],
   ["cloud writer stops before rollback", T.rollback, "  await cloud.writer.stop();\n", ""],
   ["transfer claimed once", T.exclusive, 'if (prior && prior.status !== "ABORTED") throw new CutoverError("TRANSFER_CLAIMED");', ""],
   ["abort recorded after a clean refusal", T.prior, 'if (ledger.status === "TRANSFERRING") advance(', "if (false) advance("],
-  ["abort proved by an inactive destination", T.ambiguous, '(await inactive(to)) ? "ABORTED" : "AMBIGUOUS"', '"ABORTED"'],
+  ["no blind retry after re-block", "^ambiguous re-block", 'p.blockReason === "RESTORED" && sealed[SCOPE_KEY(p.scope)] === p.revision', 'true'],
+  ["abort proved by an inactive destination", T.ambiguous, '(await inactive(to, ledger.sealed)) ? "ABORTED" : "AMBIGUOUS"', '"ABORTED"'],
   ["unblocking marked before the loop", T.ambiguous, '      advance(from, transferId, "UNBLOCKING");\n', ""],
   ["enabled recorded", T.cutover, '      advance(from, transferId, "ENABLED");\n', ""],
   ["preblock refusal", T.preblock, 'if (unknown.length) throw new CutoverError("PREBLOCKED", unknown.length);', ""],
   ["preblock verified against the ledger", T.preblock, " && prior?.sealed[SCOPE_KEY(p.scope)] === p.revision", ""],
   ["verified preblock accepted", T.prior, '!(p.blockReason === "TRANSFER" && prior', "!(false && prior"],
-  ["drift refusal", T.drift, 'if (drift || fresh.partitions.length !== after.partitions.length) throw new CutoverError("SNAPSHOT_DRIFT");', ""],
+  ["drift refusal", T.drift, 'if (drift) throw new CutoverError("SNAPSHOT_DRIFT");', ""],
   ["unblock pinned to the verified revision", T.ambiguous, "expectedRevision: p.revision, evidence });", "expectedRevision: (await store.scope(p.scope, fences.seller).read()).revision, evidence });"],
   ["partial unblock blocked again", T.ambiguous, '          await part.block({ restoreId, expectedRevision: revision, reason: "OPERATOR" }).catch(() => {});\n', ""],
   ["activation opens admission only at the end", T.activation, "  try {\n    await cloud.writer.start();", "  cloud.writer.openAdmission();\n  try {\n    await cloud.writer.start();"],
@@ -76,15 +78,24 @@ const MUTANTS = [
   ["activation failure recorded", T.activation, 'advance(result.from, result.transferId, "ACTIVATION_FAILED");', ""],
   ["machine keeps its marker", T.rebuild, "if (!existsSync(this.file)) writeFileSync(this.file, JSON.stringify({ disabled: false, path }), { mode: 0o600 });", "writeFileSync(this.file, JSON.stringify({ disabled: false, path }), { mode: 0o600 });"],
   ["machine keeps its restored path", T.rebuild, "const saved = this.agent().path;", "const saved = path;"],
-  ["refresh unresolved is durable", T.rebuild, ', "refresh", join(dir, "refresh-unresolved"));', ', "refresh");'],
+  ["refresh unresolved is durable", T.rebuild, ', "refresh", join(dir, "refresh-unresolved"));', ', "refresh", join(dir, String(Math.random()) + "-process-flag"));'],
   ["setPath persists", T.rebuild, "    writeFileSync(this.file, JSON.stringify({ ...this.agent(), path }), { mode: 0o600 });\n", ""],
+  ["duplicate cutover refused before it closes admission", T.exclusive, '  if (claimed && claimed.status !== "ABORTED") throw new CutoverError("TRANSFER_CLAIMED");\n', ""],
+  ["cutover destination paths agree", T.destination, '  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");\n  // A duplicate', "  // A duplicate"],
+  ["rollback source paths agree", T.destination, '  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");\n  for (const w', "  for (const w"],
+  ["partial boot stops what started", T.partial, "      for (const w of [this.worker, this.refresh]) {\n        w.closeAdmission();\n        await w.stop().catch(() => w.kill());\n      }\n", ""],
+  ["partial boot closes admission", T.partial, "        w.closeAdmission();\n        await w.stop().catch(() => w.kill());\n      }\n      throw error;", "        await w.stop().catch(() => w.kill());\n      }\n      throw error;"],
+  ["enabled state re-verified after the unblock loop", T.enable, 'contentDigest(final) !== contentDigest(after)) throw new CutoverError("SNAPSHOT_DRIFT");', 'false) throw new CutoverError("SNAPSHOT_DRIFT");'],
+  ["drift compares partition count first", T.drift, "const drift = fresh.partitions.length !== after.partitions.length || ", "const drift = "],
+  ["refresh owner needs a durable flag", T.cloudrefresh, '    if (kind === "refresh" && !flagFile) throw new CutoverError("FLAG_REQUIRED");\n', ""],
+  ["log codes allowlisted", T.logcodes, 'LOGGABLE.has(error?.code) ? error.code : "ERROR"', 'error?.code ?? "ERROR"'],
   ["setAgent keeps the path", T.rebuild, "JSON.stringify({ ...this.agent(), disabled })", "JSON.stringify({ disabled })"],
 ];
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const work = fs.mkdtempSync(join(os.tmpdir(), "progress-cutover-mutants-"));
 const only = (process.env.CUTOVER_MUTANTS ?? "").split(",").filter(Boolean);
-const chosen = MUTANTS.filter(([label]) => !only.length || only.some((word) => label.includes(word)));
+const chosen = selectMutants(MUTANTS, only, (pattern) => Object.keys(T).find((key) => T[key] === pattern));
 
 function run(pattern, from, to) {
   const dir = fs.mkdtempSync(join(work, "m-"));

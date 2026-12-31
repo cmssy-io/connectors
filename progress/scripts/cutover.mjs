@@ -16,6 +16,14 @@ export const sha = (value) => createHash("sha256").update(value).digest("hex");
 export const RESOURCE = (kind) => ({ marketplace: "allegro", environment: "SANDBOX", sellerId: SELLER, kind, resourceId: SELLER });
 const STALE = new Set(["LEASE_LOST", "LEASE_EXPIRED"]);
 const SCOPE_FIELDS = ["workspaceId", "integrationId", "environment", "accountId"];
+// The only codes a log may carry: ours and the store's. Anything else thrown (a callback, a stand-in) is just "ERROR".
+const LOGGABLE = new Set([
+  "AGENT_NOT_DISABLED", "BACKUP_FAILED", "CREDENTIAL_REF_MISSING", "CURSOR_DIRTY", "DESTINATION_MISMATCH", "DIGEST_MISMATCH", "LEDGER_UNREADABLE",
+  "PREBLOCKED", "REFRESH_UNRESOLVED", "SCOPE_MISMATCH", "SELLER_MISMATCH", "SNAPSHOT_DRIFT", "SOURCE_DEACTIVATED", "TRANSFER_CLAIMED",
+  "UNRESOLVED_INTENT", "WRITER_ALIVE", "ADMISSION_CLOSED", "NOT_RUNNING", "FLAG_REQUIRED",
+  "BLOCKED", "INTENT_CONFLICT", "LEASE_EXPIRED", "LEASE_HELD", "LEASE_LOST", "MODE_CONFLICT", "REVISION_CONFLICT", "RESTORE_CONFLICT",
+]);
+export const safeCode = (error) => (LOGGABLE.has(error?.code) ? error.code : "ERROR");
 const OFFER_ID = /^[a-z0-9-]{1,40}$/;
 
 export class CutoverError extends Error {
@@ -121,6 +129,8 @@ export class Worker {
   inflight = new Set();
   #unresolved = false;
   constructor(name, path, kind, flagFile = null) {
+    // A refresh owner without a durable flag could lose an unresolved outcome with its process.
+    if (kind === "refresh" && !flagFile) throw new CutoverError("FLAG_REQUIRED");
     Object.assign(this, { name, path, kind, flagFile });
   }
   // An unresolved refresh must survive the process that noticed it, so the machine keeps it in a file.
@@ -156,24 +166,25 @@ export class Worker {
       const { restoreId } = await part.read();
       const id = restoreId ? { restoreId } : {};
       const begun = await part.begin({ ...intent, ...id });
-      if (!begun.created) return; // replay: the stored receipt answers, nothing is dispatched twice
+      if (!begun.created) return begun.receipt; // replay: the stored receipt answers, nothing is dispatched twice
       if (crash) return;
       await receiver.accept({ scope, ...intent });
       const { revision } = await part.read();
       await part.commit({ ...id, expectedRevision: revision, outcomes: [{ operationId, status: "SUCCEEDED" }] });
+      return part.receipt(operationId);
     };
     const run = (async () => {
       try {
-        await attempt();
+        return await attempt();
       } catch (error) {
         if (!STALE.has(error.code)) throw error;
         this.fence = await this.claim(); // LEASE_HELD here means someone else owns the resource: stop.
-        await attempt(); // same operation id: begin returns the stored receipt.
+        return await attempt(); // same operation id: begin returns the stored receipt.
       }
     })();
     this.inflight.add(run);
     try {
-      await run;
+      return await run;
     } finally {
       this.inflight.delete(run);
     }
@@ -209,8 +220,17 @@ export class Machine {
   }
   async boot() {
     if (this.agent().disabled) return 0;
-    await this.worker.start();
-    await this.refresh.start();
+    try {
+      await this.worker.start();
+      await this.refresh.start();
+    } catch (error) {
+      // Partial start: never leave one owner running, holding a lease or admitting sends.
+      for (const w of [this.worker, this.refresh]) {
+        w.closeAdmission();
+        await w.stop().catch(() => w.kill());
+      }
+      throw error;
+    }
     this.worker.openAdmission();
     this.refresh.openAdmission();
     return 2;
@@ -221,6 +241,11 @@ export class Machine {
     return this.boot();
   }
 }
+
+// The workers must run on the very file the transfer fills; a path changed on one side would start them on an empty store.
+const sameDestination = ({ path, writer, refresh }) =>
+  [writer, refresh].every((w) => resolve(w.path) === resolve(path)) &&
+  resolve(refresh.flagFile) === resolve(path, "..", "cloud-refresh-unresolved");
 
 const cli = (...args) => {
   try {
@@ -302,9 +327,12 @@ async function reconcile(store, fence, receiver) {
   return settled;
 }
 
-function checkRefs({ refs, hasRef }) {
+// hasRef may be async (a vault lookup); only a literal true counts, a thrown lookup or a truthy non-boolean does not.
+const resolves = async (hasRef, ref) => (await Promise.resolve().then(() => hasRef(ref)).catch(() => false)) === true;
+async function checkRefs({ refs, hasRef }) {
   const present = Array.isArray(refs) ? refs : [];
-  const bad = REQUIRED_REFS.filter((ref) => !present.includes(ref) || !hasRef(ref)).length + present.filter((ref) => !REQUIRED_REFS.includes(ref)).length;
+  let bad = present.filter((ref) => !REQUIRED_REFS.includes(ref)).length;
+  for (const ref of REQUIRED_REFS) if (!present.includes(ref) || !(await resolves(hasRef, ref))) bad++;
   if (bad) throw new CutoverError("CREDENTIAL_REF_MISSING", bad);
 }
 
@@ -322,12 +350,14 @@ async function checkSeller(readOffers, snapshot, expected) {
   return { ok, found };
 }
 
-const inactive = async (path) => {
+const inactive = async (path, sealed) => {
   if (!existsSync(path)) return true;
   try {
     const store = await openSqliteProgressStore({ path, readOnly: true });
     try {
-      return (await store.snapshot()).partitions.every((p) => p.mode === "BLOCKED");
+      const { partitions } = await store.snapshot();
+      return partitions.length === Object.keys(sealed).length && partitions.every((p) =>
+        p.mode === "BLOCKED" && p.blockReason === "RESTORED" && sealed[SCOPE_KEY(p.scope)] === p.revision);
     } finally {
       await store.close();
     }
@@ -340,7 +370,7 @@ const inactive = async (path) => {
 async function settle(from, to, transferId) {
   const ledger = readLedger(from);
   if (ledger?.transferId !== transferId) return;
-  if (ledger.status === "TRANSFERRING") advance(from, transferId, (await inactive(to)) ? "ABORTED" : "AMBIGUOUS");
+  if (ledger.status === "TRANSFERRING") advance(from, transferId, (await inactive(to, ledger.sealed)) ? "ABORTED" : "AMBIGUOUS");
   else if (ledger.status === "UNBLOCKING") advance(from, transferId, "AMBIGUOUS");
 }
 
@@ -363,7 +393,7 @@ async function block(path, owner, reason) {
 // Move ownership from one SQLite file to another. Nothing here dispatches an effect.
 async function transfer({ from, to, dir, label, env, log }) {
   const { receiver, readOffers } = env;
-  checkRefs(env); // before anything is sealed: both expected references, each resolving
+  await checkRefs(env); // before anything is sealed: both expected references, each resolving
   const transferId = randomBytes(8).toString("hex");
   const sealed = await seal(from, to, transferId, env);
   log.add(`${label}.sealed`, { digest: sealed.slice(0, 12), transfer: log.tag(transferId) });
@@ -391,8 +421,8 @@ async function transfer({ from, to, dir, label, env, log }) {
       if (!seller.ok) throw new CutoverError("SELLER_MISMATCH", seller.found);
       // The verified snapshot is what we unblock: anything that moved since (even inside readOffers) is refused.
       const fresh = await store.snapshot();
-      const drift = fresh.partitions.some((p, i) => p.revision !== after.partitions[i].revision || p.mode !== "BLOCKED") || contentDigest(fresh) !== contentDigest(after);
-      if (drift || fresh.partitions.length !== after.partitions.length) throw new CutoverError("SNAPSHOT_DRIFT");
+      const drift = fresh.partitions.length !== after.partitions.length || fresh.partitions.some((p, i) => p.revision !== after.partitions[i].revision || p.mode !== "BLOCKED") || contentDigest(fresh) !== contentDigest(after);
+      if (drift) throw new CutoverError("SNAPSHOT_DRIFT");
       const evidence = sha(JSON.stringify({ digest: sealed, offers: seller.found }));
       advance(from, transferId, "UNBLOCKING");
       const done = [];
@@ -402,6 +432,9 @@ async function transfer({ from, to, dir, label, env, log }) {
           await store.scope(p.scope, fences.seller).unblock({ restoreId: p.restoreId, expectedRevision: p.revision, evidence });
           done.push(p);
         }
+        // An already unblocked partition may have changed while the rest was being unblocked.
+        const final = await store.snapshot();
+        if (final.partitions.length !== after.partitions.length || final.partitions.some((p) => p.mode !== "ACTIVE") || contentDigest(final) !== contentDigest(after)) throw new CutoverError("SNAPSHOT_DRIFT");
       } catch (error) {
         for (const p of done) {
           const part = store.scope(p.scope, fences.seller);
@@ -420,7 +453,7 @@ async function transfer({ from, to, dir, label, env, log }) {
     }
   } catch (error) {
     await settle(from, to, transferId).catch(() => {});
-    log.add(`${label}.refused`, { code: error.code ?? "ERROR", ledger: readLedger(from)?.status });
+    log.add(`${label}.refused`, { code: safeCode(error), ledger: readLedger(from)?.status });
     throw error;
   }
 }
@@ -432,12 +465,16 @@ async function failActivation(env, result, error) {
   for (const w of [cloud.writer, cloud.refresh]) await w.stop().catch(() => w.kill());
   advance(result.from, result.transferId, "ACTIVATION_FAILED");
   const closed = await block(cloud.path, "cutover", "OPERATOR").then(() => true, () => false);
-  log.add("cloud.activation-failed", { code: error.code ?? "ERROR", stopped: true, destinationBlocked: closed });
+  log.add("cloud.activation-failed", { code: safeCode(error), stopped: true, destinationBlocked: closed });
 }
 
 // env: { machine, cloud: { path, writer, refresh }, dir, receiver, readOffers, refs, hasRef, expected, log }
 export async function cutover(env) {
   const { machine, cloud, dir, log } = env;
+  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");
+  // A duplicate cutover is refused before it touches anything, so a healthy cloud writer keeps admitting.
+  const claimed = readLedger(machine.worker.path);
+  if (claimed && claimed.status !== "ABORTED") throw new CutoverError("TRANSFER_CLAIMED");
   machine.setAgent(true);
   if (!machine.agent().disabled) throw new CutoverError("AGENT_NOT_DISABLED");
   log.add("agent.disabled", { persisted: true });
@@ -462,6 +499,7 @@ export async function cutover(env) {
 
 export async function rollback(env, restoredPath) {
   const { machine, cloud, dir, log } = env;
+  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");
   for (const w of [cloud.writer, cloud.refresh]) w.closeAdmission();
   await cloud.writer.stop();
   await cloud.refresh.stop();

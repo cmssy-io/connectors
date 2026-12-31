@@ -5,7 +5,7 @@ Scope: an **offline rehearsal** of moving the Sandbox connector from a Mac to a 
 ```sh
 node --experimental-sqlite --test --test-concurrency=1 test/sqlite-cutover.test.mjs
 node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs   # breaks each guard once, runs only its own test
-CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs   # subset by label
+CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs   # subset by test key or label fragment; an unknown word fails instead of running nothing
 ```
 
 ## What the rehearsal proves
@@ -17,7 +17,9 @@ CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrenc
 | Drain | in-flight sends finish before the owner stops | - |
 | Refresh owner | an unresolved refresh is refused whether the refresh worker is running, stopped or its lease expired; it is never replayed | `REFRESH_UNRESOLVED` |
 | Stopped | the cutover must claim the writer **and** refresh leases on the old store, so an unknown process holding one is detected | `WRITER_ALIVE` |
-| References | both expected references (and nothing else) must be listed and resolve; an empty list fails; checked before anything is sealed | `CREDENTIAL_REF_MISSING` |
+| References | both expected references (and nothing else) must be listed and resolve; `hasRef` may be async and only a literal `true` counts (a rejected, thrown or truthy non-boolean answer fails); checked before anything is sealed | `CREDENTIAL_REF_MISSING` |
+| Destination | the cloud writer and refresh owner must run on the very file the transfer fills (`cloud.path`); checked first, for cutover and rollback, before anything is touched | `DESTINATION_MISMATCH` |
+| Duplicate | a second cutover of a claimed source is refused before it disables, closes admission or stops anything, so a healthy cloud writer keeps sending | `TRANSFER_CLAIMED` |
 | Identity | every source partition has the exact expected workspace, integration, environment and account; checked before sealing | `SCOPE_MISMATCH` |
 | Ownership ledger | `<store>.owner.json` is created exclusively next to the source. It names the one transfer (id, destination) that owns the move | `TRANSFER_CLAIMED` |
 | Seal | every old partition is blocked `TRANSFER`. A block the transfer did not place (operator, restore, unknown) is refused, never transferred as active. Only the ledger's own seal (same revisions) is accepted on a retry | `PREBLOCKED` |
@@ -28,7 +30,9 @@ CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrenc
 | Cursor | each partition cursor equals the receiver's confirmed checkpoint | `CURSOR_DIRTY` |
 | Read-only check | seller, workspace and exactly 12 well-formed, unique offers map 12/12 to the stored mappings of the `offers` stream; stored mappings without a listed offer, or mappings in another stream, fail; the check has a read function only | `SELLER_MISMATCH` |
 | Pin | the unblock uses the revisions of the verified snapshot. A partition that moved (even inside the read callback) is refused before and, if it moves later, during the loop | `SNAPSHOT_DRIFT`, `REVISION_CONFLICT` |
-| Enable | partitions unblocked with an evidence digest. A mid-loop failure blocks the already unblocked ones again and marks the transfer `AMBIGUOUS` | - |
+| Enable | partitions unblocked with an evidence digest. After the loop the whole store is re-read: a changed, extra or still blocked partition is `SNAPSHOT_DRIFT`. Any failure blocks the already unblocked ones again and marks the transfer `AMBIGUOUS` | `SNAPSHOT_DRIFT` |
+| Boot | a Mac start is all or nothing: if the refresh owner cannot start (lease held) the writer is stopped, its lease released and admission closed | - |
+| Refresh flag | a refresh owner (Mac or cloud) must be built with a durable unresolved flag file; a replacement worker sharing the file still blocks a rollback | `FLAG_REQUIRED`, `REFRESH_UNRESOLVED` |
 | Activation | cloud admission stays closed until writer **and** refresh owner both started. A partial start stops both, keeps admission closed, blocks the destination (`OPERATOR`) and records `ACTIVATION_FAILED` | - |
 | Dispatch | a replay of an already known operation id returns the stored receipt and is **not** sent again (the receiver counts invocations) | - |
 | Stale fence | a writer that lost its fence re-claims and retries the same operation id once; a contested lease surfaces `LEASE_HELD`; other refusals do not re-claim | - |
@@ -36,11 +40,11 @@ CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrenc
 
 ### Ledger states
 
-`TRANSFERRING` -> `UNBLOCKING` -> `ENABLED`. After a clean refusal before `UNBLOCKING`, the ledger becomes `ABORTED` **only if** the destination file is absent or has no active partition; then (and only then) a retry may use a new destination file and a new transfer id (the old one is kept in `history`). `ENABLED`, `AMBIGUOUS` (failure during unblock, a destination that turned active, a half seal, a crash) and `ACTIVATION_FAILED` are never cleared by code: a second cutover of the same source fails with `TRANSFER_CLAIMED`. Clearing is an operator decision that needs evidence about which side is live.
+`TRANSFERRING` -> `UNBLOCKING` -> `ENABLED`. After a clean refusal before `UNBLOCKING`, the ledger becomes `ABORTED` **only if** the destination file is absent or every restored partition still matches the source seal by scope and revision. A later block cannot prove that the writer never ran. Even a partial reconciliation changing a revision needs manual review; then (and only then) a retry may use a new destination file and a new transfer id (the old one is kept in `history`). `ENABLED`, `AMBIGUOUS` (failure during unblock, a destination that turned active, a half seal, a crash) and `ACTIVATION_FAILED` are never cleared by code: a second cutover of the same source fails with `TRANSFER_CLAIMED`. Clearing is an operator decision that needs evidence about which side is live.
 
 After a refusal past the seal step both sides stay blocked. `REFRESH_UNRESOLVED`, `WRITER_ALIVE`, `CREDENTIAL_REF_MISSING`, `SCOPE_MISMATCH`, `PREBLOCKED` and `TRANSFER_CLAIMED` happen before anything is sealed (or before the ledger is replaced): the old store keeps its state. Fix the cause, then rerun; after `ABORTED` use a new target file and `attempt` number (backups never overwrite).
 
-The cutover log (`CutoverLog`) holds step names, refusal codes, counts and short digests. A test checks it for workspace, seller, offer, SKU, cursor, reference, operation and path canaries, on success and on a refusal.
+The cutover log (`CutoverLog`) holds step names, refusal codes, counts and short digests. A code is logged only if it is on the allowlist (`safeCode`: our codes and the store's); anything else a callback threw is logged as `ERROR`. A test checks it for workspace, seller, offer, SKU, cursor, reference, operation and path canaries, on success and on a refusal.
 
 ## Operator runbook (live, outside this repository)
 

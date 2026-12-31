@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   CutoverError, CutoverLog, EXPECTED_OFFERS, Machine, REQUIRED_REFS, RESOURCE, Receiver, SELLER, Worker,
-  contentDigest, cutover, deactivate, readLedger, rollback, sha,
+  contentDigest, cutover, deactivate, readLedger, rollback, sha, safeCode,
 } from "../scripts/cutover.mjs";
-import { classify } from "../scripts/cutover-verdict.mjs";
+import { classify, selectMutants } from "../scripts/cutover-verdict.mjs";
 import { openSqliteProgressStore } from "../src/sqlite.mjs";
 
 // Synthetic ids only. Every file lives in a private temp directory removed after each test.
@@ -84,7 +84,7 @@ async function rig(t, { pending = [], extra = false, orphan = false, stray = fal
       market.reads++;
       return { sellerId: market.sellerId, workspaceId: market.workspaceId, offers: market.offers ?? market.skus.map((sku) => ({ sku, offerId: offerOf(sku) })) };
     },
-    cloud: { path: cloudPath, writer: new Worker("cloud-writer", cloudPath, "seller"), refresh: new Worker("cloud-refresh", cloudPath, "refresh") },
+    cloud: { path: cloudPath, writer: new Worker("cloud-writer", cloudPath, "seller"), refresh: new Worker("cloud-refresh", cloudPath, "refresh", join(dir, "cloud-refresh-unresolved")) },
   };
   t.after(async () => {
     for (const w of [machine.worker, machine.refresh, env.cloud.writer, env.cloud.refresh]) await w.kill();
@@ -176,7 +176,9 @@ test("replay: a committed operation id is never dispatched a second time", async
   const env = await rig(t);
   await ok(cutover(env));
   await ok(env.cloud.writer.send(scope("offers"), "op-once", env.receiver));
-  await ok(env.cloud.writer.send(scope("offers"), "op-once", env.receiver));
+  const receipt = await ok(env.cloud.writer.send(scope("offers"), "op-once", env.receiver));
+  assert.equal(receipt?.status, "SUCCEEDED");
+  assert.equal(receipt.operationId, "op-once");
   assert.equal(env.receiver.calls, 1, "one invocation, not one distinct id");
   await ok(env.cloud.writer.send(scope("offers"), "op-open", env.receiver, { crash: true }));
   await ok(env.cloud.writer.send(scope("offers"), "op-open", env.receiver));
@@ -300,6 +302,9 @@ test("credential references: both expected references must be present and resolv
     ["unexpected extra", [...REQUIRED_REFS, "ref-other-1"], () => true],
     ["unresolvable", [...REQUIRED_REFS], (ref) => ref !== "ref-refresh-1"],
     ["not an array", undefined, () => true],
+    ["async lookup says no", [...REQUIRED_REFS], async () => false],
+    ["truthy non-boolean", [...REQUIRED_REFS], () => "yes"],
+    ["lookup throws", [...REQUIRED_REFS], () => { throw new Error("vault down"); }],
   ]) {
     const env = await rig(t);
     Object.assign(env, { refs, hasRef });
@@ -375,11 +380,25 @@ test("exclusive transfer: a second cutover of the same sealed source cannot enab
   assert.equal(existsSync(env.cloud.path), false, "no second destination");
   assert.deepEqual(readLedger(source(env)), first, "the ledger still names the first transfer");
   assert.equal(writers(env, "seller"), 1);
+  await ok(env.cloud.writer.send(scope("offers"), "op-still-healthy", env.receiver)); // the refusal did not close the healthy writer
+  assert.deepEqual([env.cloud.writer.admitting, env.cloud.refresh.admitting, env.receiver.calls], [true, true, 1]);
+
+  // A claim that lands after the early check (during the drain) is still caught where the ledger is taken.
+  const raced = await rig(t);
+  const drain = raced.machine.refresh.stop.bind(raced.machine.refresh);
+  raced.machine.refresh.stop = async () => {
+    await drain();
+    deactivate(source(raced));
+  };
+  await refusal(cutover(raced), "TRANSFER_CLAIMED");
+  assert.equal(readLedger(source(raced)).transferId, "manual", "the earlier claim was not replaced");
+  assert.equal(existsSync(raced.cloud.path), false);
 });
 
 test("ambiguous transfers are never retried automatically", async (t) => {
   const env = await rig(t);
   env.beforeUnblock = async (i) => {
+    assert.equal(ledgerStatus(source(env)), "UNBLOCKING");
     // the second partition moves after the snapshot we verified: its pinned revision no longer matches
     if (i === 1) await touch(env.cloud.path, scope("orders"), [{ localId: "x", remoteId: "y" }]);
   };
@@ -433,7 +452,30 @@ test("drift: a partition that changes while the seller is read is not unblocked"
   const cloud = await peek(env.cloud.path, same);
   assert.ok(modes(cloud).every((m) => m.startsWith("BLOCKED")));
   assert.equal(cloud.partitions.find((p) => p.scope.stream === "offers").mappings.length, 11);
-  assert.equal(ledgerStatus(source(env)), "ABORTED");
+  assert.equal(ledgerStatus(source(env)), "AMBIGUOUS");
+});
+
+test("ambiguous re-block after another process committed must not lose the effect on retry", async (t) => {
+  const env = await rig(t);
+  const read = env.readOffers;
+  env.readOffers = async () => {
+    await rogue(env.cloud.path, async (part) => {
+      const p = part(scope("orders"));
+      const { revision, restoreId } = await p.read();
+      await p.unblock({ restoreId, expectedRevision: revision, evidence: sha("ran") });
+      const operationId = "op-effect";
+      await p.begin({ restoreId, operationId, kind: "offer.stock", fingerprint: sha(operationId) });
+      await p.commit({ restoreId, expectedRevision: (await p.read()).revision, outcomes: [{ operationId, status: "SUCCEEDED" }] });
+      await p.block({ restoreId, expectedRevision: (await p.read()).revision, reason: "OPERATOR" });
+    }, { lease: false });
+    return read();
+  };
+  await refusal(cutover(env), "SNAPSHOT_DRIFT");
+  assert.equal(ledgerStatus(source(env)), "AMBIGUOUS");
+  env.readOffers = read;
+  retryAt(env, "fresh.db");
+  await refusal(cutover(env), "TRANSFER_CLAIMED");
+  assert.equal(existsSync(env.cloud.path), false);
 });
 
 test("activation failure: a refresh that cannot start leaves no writer, closed admission and a blocked destination", async (t) => {
@@ -501,6 +543,108 @@ test("the cutover log is redacted", async (t) => {
   await assert.rejects(cutover(refused));
   assert.equal(JSON.stringify(refused.log.entries).includes("seller-2"), false);
   assert.ok(refused.log.entries.some((e) => e.step.endsWith(".refused") && e.code === "SELLER_MISMATCH"));
+});
+
+test("destination: a cloud path changed on one side is refused before anything moves", async (t) => {
+  const env = await rig(t);
+  env.cloud.path = join(env.dir, "cloud-2.db"); // the workers would still start on the old, empty cloud.db
+  await refusal(cutover(env), "DESTINATION_MISMATCH");
+  assert.deepEqual([readLedger(source(env)), env.machine.agent().disabled, writers(env, "seller"), existsSync(env.cloud.path)], [null, false, 1, false]);
+
+  const live = await rig(t);
+  await ok(cutover(live));
+  live.cloud.writer.path = join(live.dir, "elsewhere.db");
+  const restored = join(live.dir, "restored.db");
+  await refusal(rollback(live, restored), "DESTINATION_MISMATCH");
+  assert.deepEqual([live.cloud.writer.running, live.cloud.writer.admitting, existsSync(restored)], [true, true, false], "the cloud writer was not touched");
+});
+
+test("partial boot: a refresh lease held elsewhere leaves no writer running, leased or admitting", async (t) => {
+  const env = await rig(t);
+  await ok(cutover(env));
+  const restored = join(env.dir, "restored.db");
+  await ok(rollback(env, restored));
+  const ghost = new Worker("ghost-refresh", restored, "refresh", join(env.dir, "ghost-flag"));
+  await ghost.start();
+  t.after(() => ghost.kill());
+  const fresh = new Machine(env.dir, restored); // a restart after the rollback, with the refresh lease still held
+  await assert.rejects(fresh.boot(), { code: "LEASE_HELD" });
+  assert.deepEqual([fresh.worker.running, fresh.refresh.running], [false, false]);
+  await assert.rejects(fresh.worker.send(scope("offers"), "op-leak", env.receiver), { code: "ADMISSION_CLOSED" });
+  assert.equal(env.receiver.calls, 0, "nothing reached the receiver");
+  const probe = new Worker("probe", restored, "seller");
+  await ok(probe.start()); // the writer lease was released, not left behind
+  await probe.stop();
+});
+
+test("enable: a change to an already unblocked partition is not left enabled", async (t) => {
+  const env = await rig(t);
+  env.beforeUnblock = async (i) => {
+    if (i === 1) await touch(env.cloud.path, scope("offers"), [{ localId: "sku-01", remoteId: null }]); // partition 0 is live by now
+  };
+  await refusal(cutover(env), "SNAPSHOT_DRIFT");
+  assert.equal(ledgerStatus(source(env)), "AMBIGUOUS");
+  assert.ok((await peek(env.cloud.path, modes)).every((m) => m.startsWith("BLOCKED")), "every partition was blocked again");
+  assert.equal(writers(env, "seller"), 0);
+  assert.equal(env.log.entries.some((e) => e.step.endsWith("writes-enabled")), false);
+});
+
+test("drift: a partition added while the seller is read is refused as drift, not as a crash", async (t) => {
+  const env = await rig(t);
+  const read = env.readOffers;
+  env.readOffers = async () => {
+    await touch(env.cloud.path, scope("zzz"), [{ localId: "x", remoteId: "y" }]);
+    return read();
+  };
+  await refusal(cutover(env), "SNAPSHOT_DRIFT");
+  assert.equal(env.cloud.writer.running, false);
+  assert.notEqual(ledgerStatus(source(env)), "ENABLED");
+});
+
+test("cloud refresh: an unresolved outcome survives replacing the worker, and a refresh owner needs a durable flag", async (t) => {
+  assert.throws(() => new Worker("flagless", "x.db", "refresh"), { code: "FLAG_REQUIRED" });
+  const env = await rig(t);
+  await ok(cutover(env));
+  const { flagFile } = env.cloud.refresh;
+  env.cloud.refresh.unresolved = true;
+  await env.cloud.refresh.kill(); // lease lost with the process
+  env.cloud.refresh = new Worker("cloud-replacement", env.cloud.path, "refresh", join(env.dir, "wrong-flag"));
+  await refusal(rollback(env, join(env.dir, "wrong.db")), "DESTINATION_MISMATCH");
+  env.cloud.refresh = new Worker("cloud-refresh-2", env.cloud.path, "refresh", flagFile);
+  const restored = join(env.dir, "restored.db");
+  await refusal(rollback(env, restored), "REFRESH_UNRESOLVED");
+  assert.equal(existsSync(restored), false, "no rollback while a refresh outcome is unknown");
+  assert.deepEqual(await peek(env.cloud.path, modes), ["ACTIVE/null", "ACTIVE/null"]);
+});
+
+test("the log carries only known codes, never one a callback threw", async (t) => {
+  const env = await rig(t);
+  env.readOffers = async () => {
+    throw Object.assign(new Error("boom"), { code: "seller-2" });
+  };
+  await assert.rejects(cutover(env), { code: "seller-2" });
+  assert.deepEqual(env.log.entries.filter((e) => e.step.endsWith(".refused")).map((e) => e.code), ["ERROR"]);
+  assert.equal(JSON.stringify(env.log.entries).includes("seller-2"), false);
+
+  const act = await rig(t);
+  act.cloud.refresh.start = async () => {
+    throw Object.assign(new Error("boom"), { code: WS });
+  };
+  await assert.rejects(cutover(act), { code: WS });
+  assert.deepEqual(act.log.entries.filter((e) => e.step === "cloud.activation-failed").map((e) => e.code), ["ERROR"]);
+  assert.equal(JSON.stringify(act.log.entries).includes(WS), false);
+  assert.deepEqual([safeCode({ code: "LEASE_HELD" }), safeCode(null), safeCode({ code: 5 })], ["LEASE_HELD", "ERROR", "ERROR"]);
+});
+
+test("mutant selector: a key or label selects, an unknown word is an error, not an empty pass", () => {
+  const mutants = [["alpha guard", "^a"], ["beta guard", "^b"], ["gamma", "^b"]];
+  const keyOf = (pattern) => ({ "^a": "first", "^b": "second" })[pattern];
+  const names = (words) => selectMutants(mutants, words, keyOf).map(([label]) => label);
+  assert.deepEqual(names([]), ["alpha guard", "beta guard", "gamma"]);
+  assert.deepEqual(names(["second"]), ["beta guard", "gamma"], "by test key");
+  assert.deepEqual(names(["alpha", "gamma"]), ["alpha guard", "gamma"], "by label fragment");
+  assert.throws(() => names(["reboot"]), /selects no mutant: reboot/);
+  assert.throws(() => names(["first", "typo"]), /typo/);
 });
 
 test("mutant verdict: only an assertion failure in the intended test of a full run is a kill", () => {
