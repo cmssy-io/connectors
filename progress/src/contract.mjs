@@ -68,7 +68,7 @@ const cycleShape = shape({ digest, offset: int, total: int });
 const cycle = (value) => cycleShape(value) && value.offset <= value.total;
 
 const SCOPE = { workspaceId: id, integrationId: id, environment: oneOf(ENVIRONMENTS), accountId: id, stream: id };
-const INTENT = { restoreId: restoreGuard, operationId: id, fingerprint: digest, kind };
+const INTENT = { restoreId: restoreGuard, expectedRevision: optional(int), operationId: id, fingerprint: digest, kind };
 const COMMIT = {
   restoreId: restoreGuard,
   expectedRevision: int,
@@ -228,7 +228,8 @@ const expect = (head, expectedRevision, restoreId) => {
 // Invariant: an intent exists before any effect, and one operationId means one request.
 export function planBegin(head, existing, intent) {
   if (head.mode === "BLOCKED") fail("BLOCKED", "dispatch is blocked until the partition is verified");
-  checkGeneration(head, intent.restoreId);
+  if (intent.expectedRevision === undefined) checkGeneration(head, intent.restoreId);
+  else expect(head, intent.expectedRevision, intent.restoreId);
   if (existing) {
     if (existing.fingerprint !== intent.fingerprint || existing.kind !== intent.kind)
       fail("FINGERPRINT_CONFLICT", "operationId was already used with different input");

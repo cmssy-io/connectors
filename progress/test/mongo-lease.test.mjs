@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { Collection, Long, MongoClient, ObjectId } from "mongodb";
 import { leaseConformance } from "../conformance/lease.mjs";
 import { openMongoProgressStore } from "../src/index.mjs";
+import { runEffect } from "../src/recovery.mjs";
 
 // Pinned on purpose: these tests may only ever touch new random databases on the local replica.
 const client = new MongoClient("mongodb://127.0.0.1:27318/?directConnection=true", { serverSelectionTimeoutMS: 5000 });
@@ -121,4 +122,39 @@ test("an exhausted generation refuses new claims instead of wrapping", async () 
   await store.release(await claim(store, "w-1"));
   await dbOf(store).collection("progress_leases").updateOne({ _id: KEY }, { $set: { generation: 2147483647 } });
   await assert.rejects(claim(store, "w-2"), { code: "LEASE_LIMIT" }, "A wrapped generation would let an ancient fence match again.");
+});
+
+test("reopening Mongo after an accepted write cannot release a stock resource on a bare zero", async () => {
+  const store = await fresh({ requireLease: true });
+  const scope = { ...SCOPE, stream: "inventory" };
+  const resource = { ...RESOURCE, kind: "offer", resourceId: "offer-1" };
+  const approvalFingerprint = "b".repeat(64);
+  const effect = { ...intent("write-1"), kind: "stock.set", scope, resource, cursor: "after-1" };
+  const options = {
+    store, effect, owner: "worker-a", ttlMs: 30000, approvalFingerprint,
+    authorize: () => ({ allowed: true, approvalFingerprint, scope, resource }),
+  };
+  const remote = [];
+  const dispatch = (request) => {
+    remote.push({ ...request, status: "SUCCEEDED", receiptId: "receipt-1" });
+    throw new Error("reply lost");
+  };
+  assert.equal((await runEffect({ ...options, dispatch })).status, "UNKNOWN");
+  const next = await open(names.get(store), { requireLease: true });
+  const retry = { ...options, store: next, owner: "worker-b", dispatch };
+  const reads = [];
+  assert.equal((await runEffect({ ...retry, readback(request) { reads.push(request); return { quantity: 0 }; } })).status, "UNKNOWN");
+  const { cursor, ...expected } = effect;
+  assert.deepEqual(reads, [expected]);
+  assert.equal((await next.scope(scope).read()).pending, 1);
+  assert.equal((await next.scope(scope).read()).cursor, null, "an ambiguous reading cannot move the cursor");
+  await assert.rejects(runEffect({
+    ...retry, effect: { ...effect, operationId: "write-2", cursor: "after-2" },
+  }), { code: "INTENT_CONFLICT" });
+  const recovered = await runEffect({ ...retry, readback: () => remote[0] });
+  assert.equal(recovered.status, "SUCCEEDED");
+  assert.equal(recovered.result.remoteId, "receipt-1");
+  assert.equal((await store.scope(scope).read()).cursor, "after-1");
+  assert.deepEqual(await runEffect(retry), recovered, "redelivery reads the durable receipt");
+  assert.equal(remote.length, 1, "neither restart nor the competing write may dispatch again");
 });

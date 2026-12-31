@@ -1,6 +1,6 @@
 # Connector progress store
 
-Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, mappings, an event cursor and a stock cycle, scoped to one partition and committed atomically. Storage only - nothing here calls a marketplace or Cmssy.
+Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, mappings, an event cursor and a stock cycle, scoped to one partition and committed atomically. Stores perform no external calls. An opt-in [recovery helper](#interrupted-effects) invokes host callbacks.
 
 - `src/contract.mjs` - portable rules: validation, state transitions, snapshot format. No I/O.
 - `src/mongo.mjs` - MongoDB adapter (driver 7, transactions, needs a replica set).
@@ -12,7 +12,7 @@ Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, ma
 
 - [Leases](#leases-guarded-mode) are optional: without them every call below behaves as before.
 
-Keep existing connector commands unchanged. This package has no live writer; it only offers the lease a writer would hold.
+Existing commands are unchanged. This package has no live writer.
 
 ## Interface
 
@@ -107,6 +107,25 @@ Limits:
 - SQLite: one file on one host. No network filesystem, no second host, and a wall clock stepped backwards can revive an expired lease that nobody took (a taken one stays fenced by generation). MongoDB: the clock is the primary's; a failover to a server with a different clock shifts expiry by the skew.
 - SQLite lease tables are added on the first writable open and the file version stays 1. Read-only handles on older files can inspect progress. Until the first writable open, `unresolved` and opening with both `readOnly: true` and `requireLease: true` fail with `LEASE_UNAVAILABLE`. On a read-only handle with `requireLease: true`, an unfenced write fails first with `LEASE_REQUIRED`. Writes reaching the read-only transaction fail with `READ_ONLY`.
 - Generations end at 2147483647 (`LEASE_LIMIT`).
+
+## Interrupted effects
+
+```js
+import { runEffect } from "cmssy-connector-progress/recovery";
+
+const effect = { scope, resource, operationId, kind, fingerprint, cursor };
+const options = { store, owner, ttlMs, effect, approvalFingerprint, authorize, readback };
+const receipt = await runEffect({ ...options, dispatch });
+// On RECOVER use await runEffect(options) without dispatch.
+```
+
+- Use a guarded store. Choose one resource for all conflicting writes, a stable operation ID per partition and a SHA-256 fingerprint of the exact immutable request. Retain the original input upstream. The stored fingerprint also binds scope, resource, kind, operation ID and optional cursor. Supply the same inputs on recovery. Serialize cursor deliveries in source order. Use a separate stream for independent writes without a cursor. When a checkpoint is requested, unresolved work in that stream prevents a new dispatch. The optional expectedRevision on begin rejects a stale read in the same transaction that creates the intent.
+- The host supplies `authorize(phase, request)`. Resolve current permissions and return `{ allowed: true, approvalFingerprint, scope, resource }` from trusted identity. Check inspection before cache access, dispatch before intent and again before sending, readback before reconciliation and settlement before commit (INSPECT, DISPATCH, READBACK, SETTLE). Enforce runtime intake and grants independently. Only pass dispatch when permitted. Do not retry transport writes internally.
+- Both callbacks receive `{ scope, resource, operationId, kind, fingerprint }`. Require an independently verified terminal receiver receipt containing exactly those fields plus `receiptId` and `status` (SUCCEEDED or irrevocably REJECTED). Never manufacture proof by echoing the request, inspecting current stock or treating absence as rejection. Bound callback timeouts in the host. Size the lease for worst-case renewal and read latency. The helper measures from the start of renewal, so a slow response can stop dispatch even when the store still considers the lease valid. Inspect the pending intent before resuming. A terminal receipt saves its reference in `result.remoteId` and source in `result.code`. Success advances the cursor atomically when active. Rejection saves FAILED without moving the cursor.
+- During a block, a verified success settles the intent but cannot move the cursor. A receipt with `result.code` equal to `READBACK_DEFERRED` records that fact even on replay. After audited unblocking, take a fresh lease, verify the predecessor and the source order, then commit the missing checkpoint with the current restore ID and expected revision. Skip it if progress has already passed it. Never replay a remote write to repair a cursor.
+- A lost reply, early miss or ambiguous proof returns `{ status: "UNKNOWN" }`. The PENDING intent blocks that resource across claims. Subsequent attempts only read back. On lease, permission or store error stop and inspect durable state. Escalate unresolved operations to an operator with the original identity and independent evidence. Keep runtime UNKNOWN until audited resolution. This helper cannot clear runtime quarantine, prove a restored intent's resource or fence the receiver after a process pause.
+
+Run `npm run test:local` for offline SQLite crash and takeover tests.
 
 ## Persisted data
 
