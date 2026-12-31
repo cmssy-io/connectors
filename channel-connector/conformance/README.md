@@ -13,6 +13,8 @@ Six additional [process recovery cases](recovery.test.mjs) fork the connector wi
 
 The same command also runs the [withdrawal evidence](../WITHDRAWAL.md#conformance) fixtures. They test a server-side verifier over synthetic records and take no provider.
 
+It also runs the [lifecycle](../LIFECYCLE.md#lifecycle) fixtures: both hosting modes over the runtime v1 model, with the manager's requests simulated. `LIFECYCLE_ADAPTER=./my-lifecycle.mjs` swaps in another `createLifecycle`.
+
 ## What a pass means
 
 The connector under test is `createConnector` with its real journal on disk. Around it:

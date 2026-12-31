@@ -12,6 +12,8 @@
     "test": "node --experimental-sqlite --test test/*.test.mjs conformance/*.test.mjs",
     "conformance": "node --test conformance/*.test.mjs",
     "stock:pilot": "node scripts/stock-pilot.mjs",
+    "lifecycle": "node scripts/lifecycle.mjs",
+    "lifecycle:mutants": "node scripts/lifecycle-mutants.mjs",
     "withdrawal": "node scripts/withdrawal.mjs",
     "withdrawal:mutants": "node scripts/withdrawal-mutants.mjs"
   }

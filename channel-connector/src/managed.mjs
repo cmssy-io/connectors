@@ -1,7 +1,7 @@
 import { matchesClaim } from "./wire.mjs";
 import { digest } from "./config.mjs";
 
-const CHECK = `query ConnectorAllowed($operation: String!, $fingerprint: String!) {
+export const CHECK = `query ConnectorAllowed($operation: String!, $fingerprint: String!) {
   integration { connectorAllowed(operation: $operation, fingerprint: $fingerprint) }
 }`;
 const text = (value) => typeof value === "string" && value.trim() !== "";
@@ -54,7 +54,7 @@ export function managedRunner({ config, marketplace, cmssy, managed, clock }) {
       current.namespace === identity.namespace, "SELLER_CHANGED");
   }
 
-  return async function run(scan) {
+  async function run(scan) {
     checkIdentity();
     const fence = await store.claim({ resource, owner, ttlMs });
     const owns = (current) => current?.owner === owner && count(current.generation) &&
@@ -66,15 +66,29 @@ export function managedRunner({ config, marketplace, cmssy, managed, clock }) {
     let failed = false;
     try {
       const partition = store.scope(scope, fence);
-      const inherited = await store.unresolved(fence);
-      for (const { scope: previous, operationId } of inherited) {
-        requireSafe(Object.keys(scope).every((key) => previous[key] === scope[key]) &&
-          operationId.startsWith("command:"), "UNRESOLVED");
-        if (!known(operationId)) {
-          const commandId = operationId.slice("command:".length);
-          entries.set(keyPrefix + "/command/" + commandId, { state: "UNKNOWN", command: { commandId } });
-        }
+      function remember(operationId) {
+        requireSafe(text(operationId) && operationId.startsWith("command:"), "UNRESOLVED");
+        if (known(operationId)) return;
+        const commandId = operationId.slice("command:".length);
+        requireSafe(text(commandId), "UNRESOLVED");
+        entries.set(keyPrefix + "/command/" + commandId, { state: "UNKNOWN", command: { commandId } });
       }
+      for (const { scope: previous, operationId } of await store.unresolved(fence)) {
+        requireSafe(Object.keys(scope).every((key) => previous[key] === scope[key]), "UNRESOLVED");
+        remember(operationId);
+      }
+
+      // A fresh worker has no cached claims. Check the partition even if no
+      // earlier lease is recorded, as after restoring a progress snapshot.
+      async function readPending() {
+        const head = await readActive();
+        const receipts = await partition.pending();
+        requireSafe(Array.isArray(receipts) && receipts.length === head.pending, "UNRESOLVED");
+        requireSafe(owns(await store.renew(fence, ttlMs)), "LEASE_LOST");
+        checkIdentity();
+        for (const receipt of receipts) remember(receipt.operationId);
+      }
+
       async function readActive() {
         const head = await partition.read();
         requireSafe(head.mode === "ACTIVE", "DISPATCH_BLOCKED");
@@ -169,7 +183,7 @@ export function managedRunner({ config, marketplace, cmssy, managed, clock }) {
         await partition.commit({ restoreId, expectedRevision, outcomes: [{ operationId, status }] });
       }
 
-      return await scan({ journal, keyPrefix, blocked, authorize, begin, finish });
+      return await scan({ journal, keyPrefix, blocked, authorize, begin, finish, readPending });
     } catch (error) {
       failed = true;
       throw error;
@@ -181,5 +195,9 @@ export function managedRunner({ config, marketplace, cmssy, managed, clock }) {
         if (!failed) throw error;
       }
     }
-  };
+  }
+  run.fingerprint = fingerprint;
+  run.commands = () => [...entries]
+    .filter(([key]) => key.startsWith(keyPrefix + "/command/")).map(([, entry]) => entry);
+  return run;
 }

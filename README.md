@@ -35,4 +35,4 @@ Moving an existing Allegro worker? Follow the [migration steps](./allegro-connec
 
 The shared engine originated in [cmssy-io/examples](https://github.com/cmssy-io/examples/tree/0fd877d37a1451a22a0ce1538a4ee6d4d9b4bf5d/channel-connector). See [LICENSE](./LICENSE).
 
-[Connector manifest v1](./manifest/README.md) defines operation permissions and how to review an upgrade.
+[Connector manifest v1](./manifest/README.md) defines operation permissions and how to review an upgrade. [Manifest, doctor and lifecycle](./channel-connector/LIFECYCLE.md) ([po polsku](./channel-connector/LIFECYCLE.pl.md)) walks an independent connector through them from a clean clone.

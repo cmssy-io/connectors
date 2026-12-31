@@ -94,8 +94,8 @@ test("separates the state of two accounts, workspaces and addresses", () => {
 });
 
 test("only a named refusal is a known outcome", () => {
-  const known = { code: "CONFLICT" };
-  assert.equal(isOutcomeUnknown(known), false);
+  for (const code of ["CONFLICT", "UNAUTHORIZED"])
+    assert.equal(isOutcomeUnknown({ code }), false, `${code} is a named refusal.`);
   for (const error of [
     new Error("socket hang up"),
     Object.assign(new Error("reset"), { code: "ECONNRESET" }),
