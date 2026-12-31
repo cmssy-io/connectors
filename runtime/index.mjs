@@ -210,7 +210,7 @@ export function createRuntimeWorker({
     return next;
   }
 
-  async function pass(check) {
+  async function pass(check, stopOnRateLimit, controlOnly) {
     const start = await poll();
     requireLive();
     const heartbeat = (observed, inFlight = 0) => report({ observed, inFlight, ack: false, streams: [] });
@@ -219,6 +219,7 @@ export function createRuntimeWorker({
     if (start.desired === "PAUSED")
       return report({ observed: "PAUSED", inFlight: 0, ack: start.command?.action === "PAUSE", streams: [] });
 
+    if (controlOnly) return heartbeat("RUNNING");
     const streams = [];
     const usage = [];
     for (const stream of start.enabled) {
@@ -261,6 +262,8 @@ export function createRuntimeWorker({
           return report({ observed: "RUNNING", inFlight: 0, ack: false, streams: [] }, usage);
         return heartbeat(view.desired);
       }
+      if (stopOnRateLimit && sample.result === "RATE_LIMITED" && streams.length < start.enabled.length)
+        return report({ observed: "RUNNING", inFlight: 0, ack: false, streams }, usage);
     }
     return report({ observed: "RUNNING", inFlight: 0, ack: start.command !== null, streams }, usage);
   }
@@ -279,7 +282,7 @@ export function createRuntimeWorker({
     }),
     poll: () => exclusive(poll),
     report: (row) => exclusive(() => report(row)),
-    runOnce: (check) => exclusive(() => pass(check)),
+    runOnce: (check, { stopOnRateLimit = false, controlOnly = false } = {}) => exclusive(() => pass(check, stopOnRateLimit, controlOnly)),
     state() {
       if (view && !stopped && !remaining()) stop("LEASE_EXPIRED");
       const open = view !== null && !stopped && !busy && view.desired === "RUNNING" && !uncertain;
