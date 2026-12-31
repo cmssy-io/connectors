@@ -10,6 +10,15 @@ The host resolves an authorised installation from Cmssy. The connector never rea
 
 Pause, resume, sync and recovery of an approved installation follow the [connector runtime contract](./runtime/README.md). It carries control only and grants no marketplace access.
 
+## Withdrawal evidence
+
+Units move between offers only on evidence bound to the operation, version, source, account, environment and allocation. The [withdrawal evidence contract v1](./channel-connector/WITHDRAWAL.md) ([po polsku](./channel-connector/WITHDRAWAL.pl.md)) is frozen and versioned apart from core.
+
+- A server-side verifier decides from trusted read functions only. An adapter never attests its own write and no input can upgrade a result.
+- Confirmation needs the matched command, terminal older writes, a receipt with the exact revisions and a closed source cut with a receipt for every sale before the withdrawal.
+- Zero, no result, a timeout and a lost lease are `UNKNOWN`. So is anything missing, unavailable or late.
+- Key-only and custom connectors keep working. Without a declared guarantee there is no automatic transfer. No live transfer in this release.
+
 ## Installation API
 
 In the admin GraphQL API a manager calls `integration.bindConnector(id, revision, target)`, then queries `integration.reviewConnector(id, revision, manifest)` using the returned revision. Review the exact version, environment, account, hosting mode and requested capabilities. Submit that manifest, revision and returned fingerprint to `integration.approveConnector`. All three operations need a workspace session with integration view, manage and the rights to grant the installation scopes. The approval flow uses a v1 manifest. The v1 SDK upgrade comparison remains advisory. An explicit replacement always needs v2 approval.

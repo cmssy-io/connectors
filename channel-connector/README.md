@@ -21,6 +21,8 @@ See [Conformance](./conformance/README.md) to test another marketplace adapter.
 
 [Managed command rehearsal](./MANAGED.md) covers synthetic failover and rollback on Node 22.13+. The ordinary CLI remains unchanged.
 
+[Withdrawal evidence contract v1](./WITHDRAWAL.md) ([po polsku](./WITHDRAWAL.pl.md)) defines the proof a server needs before it moves stock between offers. `npm run withdrawal` walks its fixtures offline. A key-only connector needs no change and gets no automatic transfer.
+
 ## Connect a workspace
 
 The hosted `listing` API is available across workspaces. Each integration needs explicit permissions. If the `listing` field is absent, the API is incompatible. A present field does not imply access. Use a separate empty test workspace. Create a new sales account for `demo-market` / `seller-1` and grant the same integration sales import and listing access. Sync replaces its declaration and full category catalog. Keep real accounts separate.
@@ -95,6 +97,9 @@ import {
 | `tickingClock(start?, stepMs?)` | A clock that moves one step per read, for tests. |
 | `isOutcomeUnknown(error)` | True unless the error is a clear refusal. |
 | `describeError(error, secrets)` | A code and message with every secret removed. |
+| `verifyWithdrawal({ target, scope, reads, now?, signal?, timeoutMs? })` | `{ contract, status, reason, evidenceId }`, frozen. Server side only, see [WITHDRAWAL.md](./WITHDRAWAL.md). |
+| `confirmedEvidence(result)` | The evidence of a `CONFIRMED` result the verifier created, otherwise `null`. |
+| `createWithdrawalVerifier({ scope, reads, now?, timeoutMs? })` | `{ timeoutMs, verify(target, signal) }` returning evidence or `null`. Never throws. |
 
 For an import, set `SESSION_JSON` to the intact object `{ "id": "...", "accountId": "...", "candidateId": "..." }` from the operator’s trusted `startImport` response. A bare ID cannot establish the target account. The server verifies the candidate, but the key cannot independently read the session.
 

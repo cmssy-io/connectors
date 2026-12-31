@@ -870,6 +870,9 @@ time and the last reading. `listing.unsettledCommands` lists them, also those of
   A shortage blocks the order without a partial deduction. Neither case writes to the marketplace.
 - **Verify uncertain writes.** Recover with the durable request key and a
   read, then report what the marketplace shows. Without proof report `UNKNOWN`. No blind retry.
+- **A zero report does not move stock.** Cmssy transfers units to another offer only on
+  [withdrawal evidence](./WITHDRAWAL.md) it verified itself. A connector cannot supply it. Without
+  a declared guarantee the result stays `UNKNOWN` and nothing transfers automatically.
 
 | Code | What to do |
 | --- | --- |
