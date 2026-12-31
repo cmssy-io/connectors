@@ -124,6 +124,8 @@ lifecycle.status(); // { claimed, stopped, desired, command, unknown, intake, un
 
 `execute(query, variables)` is the authenticated transport of the integration key. For runtime control the worker uses `runtimeGeneration`, `claimRuntime`, `pollRuntime` and `reportRuntime` only. The reference connector carries one stream, `LISTINGS`, and a `turn()` runs at most one bounded `sync()`.
 
+When implementing a custom `runOnce` check, use `check(stream, gate)` and call `await gate()` just before a claim or a new write. Stop on false or error and recheck the command deadline after the poll. Calling `worker.poll()` inside the check returns `BUSY`.
+
 | Situation | Reported |
 | --- | --- |
 | Paused, or no `RESUME` yet | A heartbeat. Nothing runs |

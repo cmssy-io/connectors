@@ -124,6 +124,8 @@ lifecycle.status(); // { claimed, stopped, desired, command, unknown, intake, un
 
 `execute(query, variables)` to uwierzytelniony transport klucza integracji. Do sterowania runtime worker używa wyłącznie `runtimeGeneration`, `claimRuntime`, `pollRuntime` i `reportRuntime`. Konektor referencyjny obsługuje jeden strumień, `LISTINGS`, a w jednym `turn()` wykonuje najwyżej jedno ograniczone `sync()`.
 
+Własny `runOnce` przyjmuje funkcję `check(stream, gate)`. Tuż przed przejęciem komendy lub nowym zapisem wywołaj `await gate()`. Wstrzymaj pracę po wyniku fałszywym lub błędzie. Po odczycie sprawdź ponownie termin ważności komendy. Wywołanie `worker.poll()` w środku funkcji zwróci `BUSY`.
+
 | Sytuacja | Raport |
 | --- | --- |
 | Wstrzymany albo jeszcze bez `RESUME` | Heartbeat. Nic się nie uruchamia |
