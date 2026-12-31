@@ -1,0 +1,17 @@
+{
+  "name": "cmssy-connector-device-auth",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./fake-allegro": "./test/fake-allegro.mjs"
+  },
+  "scripts": {
+    "start": "node main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "mutants": "node scripts/mutants.mjs"
+  }
+}

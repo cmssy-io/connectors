@@ -34,7 +34,7 @@ PRAGMA user_version = ${SCHEMA_VERSION};
 const unsafe = (message) => fail("STORE_UNSAFE", message);
 
 // The vault is owner-only: no symlink, hard link, foreign owner or shared directory may stand in for it.
-function secureFile(input) {
+export function secureFile(input) {
   if (typeof input !== "string" || !isAbsolute(input)) fail("INVALID", "filename must be an absolute file path");
   let dir;
   try {
