@@ -14,6 +14,21 @@ Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, ma
 
 Existing commands are unchanged. This package has no live writer.
 
+### Offline queue trace
+
+Run `node scripts/shadow.mjs` from this directory with the local MongoDB replica at
+`127.0.0.1:27318`. It creates a fresh random test database, drops it on exit
+and prints a synthetic JSON trace for replay against a read-only budget preview.
+The real worker and queue run against a fake control plane and seller. The clock
+is simulated. No live calls, credentials, billing changes or admission control.
+
+Replay `timeline` in order. Each entry names an index into either `events` or
+`decisions`. A send is an attempt, including a failed transport attempt.
+The two stock attempts share an operation id. Stock zero leaves the offer
+visible. Even a late acknowledgement of the separate withdrawal cannot settle
+the uncertain operation until the synthetic seller confirms invisibility.
+These checks do not replace a provider receipt or a Sandbox trial.
+
 ## Interface
 
 All methods are async except `scope`. Errors are `ProgressError` with a stable `code`; messages name fields, never values.
