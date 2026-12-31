@@ -105,3 +105,116 @@ test("examples carry no credential and no customer data", () => {
       assert.equal(pattern.exec(read(path))?.[0], undefined, `${path} contains something shaped like a secret or an address.`);
   assert.match("ci_" + "a".repeat(24), SECRETS[0], "Setup: the key pattern no longer matches a key.");
 });
+
+// The installation transcript and the offline examples of the public guides.
+const GUIDES = { en: "GUIDE.md", pl: "GUIDE.pl.md" };
+const guide = Object.fromEntries(Object.entries(GUIDES).map(([language, path]) => [language, read(path)]));
+const graphql = (source) => blocks(source).filter(([kind]) => kind === "graphql").map(([, body]) => body);
+const operations = (source) => graphql(source).flatMap((body) => [...body.matchAll(/^(?:query|mutation) (\w+)/gm)].map(([, name]) => name));
+const section = (source, title) => source.split(/^## /m).find((part) => part.startsWith(title)) ?? "";
+
+test("both guides carry the same GraphQL operations, variables and JSON", () => {
+  assert.deepEqual(graphql(guide.pl), graphql(guide.en), "A GraphQL example differs between the languages.");
+  assert.deepEqual(blocks(guide.pl).filter(([kind]) => kind === "json"), blocks(guide.en).filter(([kind]) => kind === "json"));
+  for (const name of ["Installation", "Scopes", "Bind", "Review", "Approve", "Key", "Preflight", "State", "Request", "Revoke", "Draft", "Save", "Validate", "Price", "Publish", "Detail", "End", "Status"])
+    assert.ok(operations(guide.en).includes(name), `The guide has no ${name} operation.`);
+});
+
+const operation = (source, name) => graphql(source).find((body) => new RegExp(`^(?:query|mutation) ${name}\\(`, "m").test(body))
+  ?.split(/^(?=query |mutation )/m).find((part) => new RegExp(`^(?:query|mutation) ${name}\\(`).test(part)) ?? "";
+const installation = (source, language) => section(source, language === "en" ? "Independent installation" : "Niezależna instalacja");
+
+for (const [language, source] of Object.entries(guide)) {
+  test(`${language}: the operations carry the arguments the server requires`, () => {
+    const publish = operation(source, "Publish"), end = operation(source, "End"), key = operation(source, "Key");
+    for (const argument of ["expectedRevision", "expectedValidationRevision", "expectedPriceRevision"])
+      assert.ok(publish.includes(`$${argument}`) && publish.includes(`${argument}: $${argument}`), `Publish must declare and pass ${argument}.`);
+    assert.ok(!/\bstatus: \$/.test(publish) && !/\$status/.test(publish), "status is a guard, not a publish argument.");
+    for (const argument of ["expectedRevision", "assignmentRevision", "clientKey"])
+      assert.ok(end.includes(`${argument}: $${argument}`), `End must pass ${argument}.`);
+    for (const argument of ["currentPassword", "mfaCode"])
+      assert.ok(key.includes(`$${argument}: String`) && key.includes(`${argument}: $${argument}`), `Key must carry ${argument} as a variable.`);
+    assert.ok(operation(source, "Price").includes("priceRevision"), "Price must select priceRevision.");
+    assert.ok(operation(source, "Detail").includes("listingRevision"), "Detail must select the revision End needs.");
+    assert.ok(operation(source, "Status").includes("commandStatus"), "Status must read commandStatus.");
+    assert.ok(operations(source).length > 0 && !/(?:password|mfa)\w*"?\s*:\s*"[^"$<]/i.test(source), "An example holds a literal credential.");
+  });
+
+  test(`${language}: the runtime sequence counts versions and keeps the key narrow`, () => {
+    const part = installation(source, language);
+    const steps = [...part.matchAll(/"expectedVersion": (\d+)[^|]*?"action": "(\w+)"/g)].map(([, version, action]) => [Number(version), action]);
+    assert.deepEqual(steps, [[0, "RESUME"], [1, "SYNC_NOW"], [2, "PAUSE"], [3, "RESUME"]], "Every accepted action raises the version by one.");
+    for (const call of ["pollRuntime", "reportRuntime", "claimRuntime", "runtimeGeneration", "connectorAllowed", "`End`", "`Status`"])
+      assert.ok(part.includes(call), `The installation must name ${call}.`);
+    const scopes = JSON.parse(part.match(/(?:exactly|dokładnie) `(\[[^`]+\])`/)[1]);
+    assert.ok(!scopes.includes("sales:import"), "The independent worker key must not run the CLI sync.");
+    assert.match(part, /Never run the CLI sync for Ink|Nigdy nie uruchamiaj synchronizacji CLI dla\s+Ink/);
+    assert.ok(part.includes("ink-market") && part.includes("channel-reference"), "Explain the manifest that matches the binding.");
+  });
+}
+
+test("the documented runtime sequence is accepted offline and stops after revocation", async () => {
+  const { createFakeCmssy } = await import(resolve(root, "../runtime/fake-cmssy.mjs"));
+  const { createRuntimeWorker, runOnce } = await import(resolve(root, "../runtime/index.mjs"));
+  const { randomUUID } = await import("node:crypto");
+  for (const language of ["en", "pl"]) {
+    const steps = [...installation(guide[language], language).matchAll(/"expectedVersion": (\d+)[^|]*?"action": "(\w+)"/g)];
+    const cmssy = createFakeCmssy({ now: Date.now });
+    const worker = createRuntimeWorker({ execute: cmssy.execute, fingerprint: cmssy.fingerprint });
+    await worker.claim();
+    const pass = () => runOnce(worker, async () => ({ result: "SUCCESS", changed: false, backlog: 0 }));
+    for (const [, version, action] of steps) {
+      cmssy.operator.request({ fingerprint: cmssy.fingerprint, requestId: randomUUID(), expectedVersion: Number(version), action, ...(action === "RESUME" && { streams: ["LISTINGS"] }) });
+      await pass();
+      assert.equal(cmssy.operator.runtime().version, Number(version) + 1, `${language}: ${action} must lead to the next documented version.`);
+    }
+    cmssy.revoke();
+    await assert.rejects(pass(), { code: "TRANSPORT_FAILED" });
+    await assert.rejects(worker.poll(), { code: "STOPPED" });
+  }
+});
+
+for (const [language, source] of Object.entries(guide)) {
+  test(`${language}: command projections carry the fields a worker routes by`, () => {
+    for (const [kind, name, field] of [["query", "Open", "items"], ["mutation", "Claim", "command"]]) {
+      const body = graphql(source).find((block) => block.includes(`${kind} ${name}(`)) ?? "";
+      const selected = body.match(new RegExp(`${field} \\{([^}]*)\\}`))?.[1] ?? "";
+      for (const required of ["commandId", "accountId", "listingId", "operation"])
+        assert.ok(selected.split(/\s+/).includes(required), `${name} does not select ${required}.`);
+    }
+  });
+
+  test(`${language}: the installation transcript names every operator and worker operation`, () => {
+    const part = section(source, language === "en" ? "Independent installation" : "Niezależna instalacja");
+    for (const call of ["bindConnector", "reviewConnector", "approveConnector", "issueToken", "requestRuntime", "revokeToken", "connectorAllowed", "runtimeGeneration", "claimRuntime"])
+      assert.ok(part.includes(call), `The transcript does not mention ${call}.`);
+    for (const action of ["RESUME", "PAUSE", "SYNC_NOW", "TRANSPORT_FAILED"]) assert.ok(part.includes(action), `Missing ${action}.`);
+  });
+
+  test(`${language}: links reach an existing file and heading`, () => {
+    for (const target of links(source).filter((link) => !/^[a-z]+:/i.test(link))) {
+      const [file, anchor] = target.split("#");
+      const full = file ? resolve(root, file) : resolve(root, GUIDES[language]);
+      assert.ok(fs.existsSync(full), `${GUIDES[language]} links to ${target}.`);
+      if (anchor && full.endsWith(".md"))
+        assert.ok(headings(fs.readFileSync(full, "utf8")).some(([, , title]) => slug(title) === decodeURIComponent(anchor)), `${target} has no such heading.`);
+    }
+  });
+}
+
+test("public examples carry no credential and no customer data", () => {
+  const patterns = [/ci_[a-f0-9]{24}/, /whsec_/, /Bearer\s+[A-Za-z0-9_-]{20,}/, /\b[0-9a-f]{64,}\b/, /[\w.+-]+@[\w-]+\.[a-z]{2,}/i, /-----BEGIN/];
+  for (const path of [...Object.values(GUIDES), "README.md", "../runtime/README.md"])
+    for (const pattern of patterns)
+      assert.equal(pattern.exec(read(path))?.[0], undefined, `${path} contains something shaped like a secret or an address.`);
+});
+
+test("the offline examples of the READMEs run", () => {
+  for (const [path, cwd] of [["README.md", root], ["../runtime/README.md", resolve(root, "../runtime")]]) {
+    const code = blocks(read(path)).filter(([kind, body]) => kind === "js" && body.includes("createFakeCmssy")).at(-1)?.[1];
+    assert.ok(code, `${path} has no offline example.`);
+    const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd, encoding: "utf8", env: { PATH: process.env.PATH } });
+    assert.equal(status, 0, `${path} example failed: ${stderr.split("\n")[0]}`);
+    if (path === "README.md") assert.equal(stdout.trim(), "DONE");
+  }
+});

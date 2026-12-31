@@ -109,6 +109,49 @@ For an import, set `SESSION_JSON` to the intact object `{ "id": "...", "accountI
 
 The connector calls the SDK as `cmssy.listings.<operation>({ ...arguments })` with the GraphQL argument names and gets the field's value back: `effectiveCapabilities`, `announceCapabilities`, `schemaRequests`, `reportCategories`, `reportSchema`, `openCommands`, `command`, `claimCommand`, `reportCommand`, `observeStock`, `submitImportPage`. `connectCmssy` names any that the installed SDK lacks. Sales use `cmssy.sales.check(document)`, `cmssy.sales.import({ document, stock, offerSource: true })` and `cmssy.sales.result({ source, saleId, offerSource: true })`.
 
+### Simulator operator
+
+`createFakeCmssy` plays the operator offline. It has no key or session checks. It does enforce the declaration revision, the schema version and the listing revision of a claim (`STALE_REVISION`), and reusing a `clientKey` for another listing or operation is a `CONFLICT`. It shows how a connector reacts, not everything the server enforces. For the real operator and worker calls see [Independent installation](./GUIDE.md#independent-installation-operator-and-worker).
+
+| Call | Arguments |
+| --- | --- |
+| `operator.requestSchema(categoryId)` | A leaf category ID with a `schemaVersion`, such as `"mugs"`. Refused `UNAVAILABLE` otherwise. The GraphQL mutation also takes the `version`. |
+| `operator.createListing({ sku, title, description?, categoryId, values, price? })` | `values` are field values as in the [guide](./GUIDE.md#4-content-publication-and-price). `price` is `{ amountMinor, currency }`. Returns `listingId`. |
+| `operator.queue(listingId, operation, clientKey)` | `operation` is `PUBLISH`, `UPDATE_CONTENT`, `UPDATE_PRICE`, `UPDATE_STOCK` or `END`. The same `clientKey` with the same listing and operation returns the same command. Reusing it for another listing or operation throws `CONFLICT`. Returns `{ commandId, ... }`. |
+
+```js
+import fs from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { createConnector, createFakeCmssy, openJournal, openMarketplace, scopeOf, tickingClock } from "./src/index.mjs";
+
+const workspaceId = "a".repeat(24), accountId = "b".repeat(24);
+const scope = scopeOf("offline", workspaceId, accountId);
+const config = { integrationId: "c".repeat(24), workspaceId, accountId, token: "offline", scope };
+const dir = fs.mkdtempSync(join(os.tmpdir(), "cmssy-example-"));
+const clock = tickingClock();
+const cmssy = createFakeCmssy({ workspaceId, accountId, clock });
+const journal = openJournal({ dir, scope });
+const marketplace = openMarketplace({ dir, scope, clock });
+const connector = createConnector({ cmssy, marketplace, journal, config, clock });
+try {
+  await connector.sync();                       // declaration and categories
+  cmssy.operator.requestSchema("mugs");
+  await connector.sync();                       // schema
+  const listingId = cmssy.operator.createListing({
+    sku: "MUG-1", title: "Blue mug", categoryId: "mugs",
+    values: [{ fieldId: "material", source: "SET", unit: null, type: "ENUM", values: ["ceramic"] }],
+  });
+  const { commandId } = cmssy.operator.queue(listingId, "PUBLISH", "publish-1");
+  const { commands } = await connector.sync();
+  console.log(commands.find((c) => c.commandId === commandId).state); // DONE
+} finally {
+  journal.close();
+}
+```
+
+For another marketplace replace `openMarketplace`. For a worker with pause, resume and recovery, see [Manifest, doctor and lifecycle](./LIFECYCLE.md) and `npm run lifecycle`.
+
 ### Results
 
 - `doctor()` returns `{ ok, checks: [{ name, status, detail }] }`. `ok` is false on any `FAIL`.

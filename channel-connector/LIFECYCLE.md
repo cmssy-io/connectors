@@ -126,6 +126,8 @@ lifecycle.status(); // { claimed, stopped, desired, command, unknown, intake, un
 
 When implementing a custom `runOnce` check, use `check(stream, gate)` and call `await gate()` just before a claim or a new write. Stop on false or error and recheck the command deadline after the poll. Calling `worker.poll()` inside the check returns `BUSY`.
 
+The operator's GraphQL calls for bind, review, approve, resume, pause and revocation, with the variables and the revision each one needs, are in the [installation transcript](./GUIDE.md#independent-installation-operator-and-worker). `PAUSE` and `RESUME` control the worker only. A paused worker still sends heartbeats. After a revoked key it stops and starts again only with a new boot.
+
 | Situation | Reported |
 | --- | --- |
 | Paused, or no `RESUME` yet | A heartbeat. Nothing runs |

@@ -251,6 +251,166 @@ import (section 7). Pass `integrationId: null` to detach. Each change raises
 `listingAssignmentRevision`, and everything the previous assignment declared or left open stops
 counting for the new one.
 
+## Independent installation (operator and worker)
+
+An independent connector needs no change to Cmssy, no private endpoint and no database access. Two
+callers use the same GraphQL API, one each:
+
+| | Operator | Worker |
+| --- | --- | --- |
+| Credential | Workspace session | Integration key (`ci_`) |
+| Uses | `integration.get`, `update`, `bindConnector`, `reviewConnector`, `approveConnector`, `issueToken`, `revokeToken`, `runtime`, `requestRuntime` | `connectorAllowed`, `runtimeGeneration`, `claimRuntime`, `pollRuntime`, `reportRuntime`, then the listing operations above |
+| Never | Gives its session to the worker | Calls an operator operation |
+
+Everything below uses variables and placeholders such as `$FINGERPRINT`. Never paste a key, a session or
+a customer value into a file or a log. Revision numbers in the replies are examples.
+
+**Revisions.** Every integration mutation except `requestRuntime` returns the new `revision`. The next one
+must send exactly that value. `requestRuntime` returns the runtime view, whose `version` is another number:
+read `integration.get` for the integration `revision` before the next operator call. After `STALE_REVISION`
+read `integration.get` again and decide again.
+
+### 1. Scopes, bind, review and approve (operator)
+
+```graphql
+query Installation($id: ID!) {
+  integration { get(id: $id) { id revision enabled scopes effectiveScopes connectorBinding tokens { id name scopes } } }
+}
+mutation Scopes($id: ID!, $revision: Int!, $scopes: [String!]) {
+  integration { update(id: $id, revision: $revision, scopes: $scopes) { id revision scopes } }
+}
+mutation Bind($id: ID!, $revision: Int!, $target: JSON!) {
+  integration { bindConnector(id: $id, revision: $revision, target: $target) { id revision connectorBinding } }
+}
+query Review($id: ID!, $revision: Int!, $manifest: JSON!) {
+  integration { reviewConnector(id: $id, revision: $revision, manifest: $manifest) }
+}
+mutation Approve($id: ID!, $revision: Int!, $manifest: JSON!, $fingerprint: String!) {
+  integration { approveConnector(id: $id, revision: $revision, manifest: $manifest, fingerprint: $fingerprint) { id revision } }
+}
+```
+
+1. `Scopes`: the connection keeps what it already has and gains `connector:runtime`, `listings:schema`,
+   `listings:commands`, `catalog:content` and, for a `LISTINGS` stream, `listings:read` (connection only).
+   Send the whole list, not a delta. The reply is `{ "revision": 5 }`.
+2. `Bind` with `revision: 5` and this `target`. Use the current `listingAssignmentRevision` of the
+   account as `listingsRevision`. The reply is `{ "revision": 6 }`.
+
+```json
+{
+  "connectorId": "ink-market",
+  "version": "1.0.0",
+  "hostingMode": "SELF_HOSTED",
+  "environment": "SANDBOX",
+  "accountId": "<SalesAccount id>",
+  "listingsRevision": 1,
+  "runtimeStreams": ["LISTINGS"]
+}
+```
+
+   `connectorId` and `version` must equal the `id` and `version` of the manifest you review. The shipped
+   `manifest.json` is `channel-reference`, so for `ink-market` review your own copy with `"id": "ink-market"`
+   and capabilities that match what your worker really does.
+
+3. `Review` with `revision: 6` and the contents of your `manifest.json` as `manifest`. The reply is a
+   JSON object that includes `fingerprint`, 64 lower-case hex characters. Read the rest of the
+   reply against your manifest. Use this fingerprint only. The advisory fingerprint of the SDK's upgrade
+   planner is not it.
+4. `Approve` with the same `revision: 6`, the same manifest and that fingerprint. The reply is the new
+   revision, for example 7. Approval grants no scope.
+
+### 2. A key with fewer scopes (operator)
+
+```graphql
+mutation Key($id: ID!, $revision: Int!, $name: String, $scopes: [String!], $currentPassword: String, $mfaCode: String) {
+  integration { issueToken(id: $id, revision: $revision, name: $name, scopes: $scopes, currentPassword: $currentPassword, mfaCode: $mfaCode) { secret integration { id revision tokens { id name scopes } } } }
+}
+```
+
+Send `name: "Ink worker"` and exactly `["connector:runtime", "listings:schema", "listings:commands", "catalog:content"]`.
+`secret` is shown once. Put it in the worker's secret store at once and drop it from the reply. Use
+`integration.revision` from this reply for the next operator call. If your account requires it, pass
+`currentPassword` or `mfaCode` through the `$currentPassword` and `$mfaCode` variables, typed at run time.
+Never write them into a file, an example or a log.
+
+This key serves an independent worker that works only in turns the runtime allows. It lacks `sales:import`,
+which `npm run sync` of the reference CLI needs, and it must stay so. Do not widen it for the CLI: that sync
+scans outside the runtime pause. Never run the CLI sync for Ink. Keep a custom worker on runtime-controlled
+turns, apart from the CLI and its key.
+
+Grant each scope on the connection and the key, as in [Scopes](#scopes). When the scopes are reduced
+or the connection is disabled, the approval clears. Granting the scopes again does not revive it: bind, review and approve
+again. The new fingerprint replaces the old one, which is refused from then on, and a worker needs a new
+boot.
+
+### 3. Preflight, claim and the paused start (worker)
+
+```graphql
+query Preflight($fingerprint: String!) {
+  integration {
+    publish: connectorAllowed(operation: "PUBLISH", fingerprint: $fingerprint)
+    end: connectorAllowed(operation: "END", fingerprint: $fingerprint)
+    generation: runtimeGeneration(fingerprint: $fingerprint)
+  }
+}
+```
+
+Both `connectorAllowed` answers must be `true`. This is a preflight and nothing more: the same check
+repeats at each claim and each write. Then `claimRuntime` with `expectedGeneration` set to `generation`
+as in [runtime v1](../runtime/README.md#worker-operations). A new installation starts paused at version 0.
+The worker polls, reports heartbeats and dispatches nothing.
+
+### 4. Resume, status, pause and sync (operator)
+
+```graphql
+query State($id: ID!) { integration { runtime(id: $id) } }
+mutation Request($id: ID!, $revision: Int!, $input: JSON!) {
+  integration { requestRuntime(id: $id, revision: $revision, input: $input) }
+}
+```
+
+| Step | `input` | Result |
+| --- | --- | --- |
+| Resume | `{ "fingerprint": "$FINGERPRINT", "requestId": "<new uuid>", "expectedVersion": 0, "action": "RESUME", "streams": ["LISTINGS"] }` | The worker acknowledges. `runtime` shows `desired: "RUNNING"` and version 1 |
+| Publish | The `publish` mutation of section 4, queued before or after the resume | While paused the command stays `PENDING` and nothing reaches the marketplace. After `RESUME` the worker claims it once |
+| Repeat the publish | The same `clientKey` | The same `commandId`. The marketplace holds one offer |
+| Sync | `{ ..., "expectedVersion": 1, "action": "SYNC_NOW" }` | Acknowledged after a real run, then version 2. No duplicate offer |
+| Pause | `{ ..., "expectedVersion": 2, "action": "PAUSE" }` | Version 3. Intake stops. `status` is `DRAINING` only while the worker reports work in flight, otherwise `UNCONFIRMED` until it reports `PAUSED`. Offers stay as they are |
+| `end` while paused | The `End` mutation, `expectedRevision` read from `Detail` just before | Queued, follow it with `Status`. The offer stays active until the next `RESUME` |
+| Resume again | `{ ..., "expectedVersion": 3, "action": "RESUME", "streams": ["LISTINGS"] }` | The worker claims the `end` and the offer closes |
+
+Every accepted action, `SYNC_NOW` included, raises `version` by one. Without a `SYNC_NOW`, `PAUSE` sends 1 and
+the next `RESUME` sends 2. Always use the latest `version` of `runtime` as `expectedVersion` and a new UUID
+per action. Runtime `PAUSE` and
+`RESUME` control the worker. They do not change one offer: that is what the listing mutations
+`pause`, `resume` and `end` do. A pause during a long read can take one more turn to be acknowledged.
+
+### 5. Revocation (operator)
+
+```graphql
+mutation Revoke($id: ID!, $revision: Int!, $tokenId: ID!) {
+  integration { revokeToken(id: $id, revision: $revision, tokenId: $tokenId) { id revision } }
+}
+```
+
+Take `tokenId` from `tokens { id name }`. At its next call the worker is refused. The reference client
+stops with `TRANSPORT_FAILED` and does not claim again. Nothing new is written to the marketplace. Stop the
+process, disable the integration if the test is over, and settle unresolved commands before discarding the
+local state.
+
+### 6. Failure handling
+
+| What the worker sees | Do |
+| --- | --- |
+| `connectorAllowed` is `false` | Do not dispatch. The operator checks scopes, assignment and approval |
+| A refusal by the runtime, a refused key or a stale fingerprint | Stop. No retry loop. After the operator fixed it, boot a new process with the approved fingerprint |
+| The operator's `requestRuntime` is refused as outdated | Read `runtime` and send a new request with the current version |
+| A lost answer after a write | Read the marketplace by its request key. Never write again. See [Pitfalls and recovery](#pitfalls-and-recovery) |
+| `UNKNOWN` (`unknown: true` in `runtime`) | Leave it to the operator: `reconcileCommand`, then `RECOVER`. A lease that merely ran out is not `UNKNOWN`: boot a new worker |
+
+Error codes are `errors[0].extensions.code`. This guide has not captured the exact codes for a revoked key
+or a stale fingerprint. Treat any error from the runtime operations as a stop.
+
 ## The contract
 
 For listing calls that require `assignmentRevision` use the value from `effectiveCapabilities`.
@@ -408,7 +568,7 @@ In the test account, prepare a published simple product with tracked stock, a un
    `listingId` and `listingRevision`. Read `requirements` for `mugs` and substitute the current
    `digest` and `assignmentRevision` into the sample `selection` below.
 3. Call `saveDraft` with the current `expectedRevision`. Run `validate` and fix any errors.
-   The example declares price contract 2. Read `priceState` before publication. With the default
+   The example declares price contract 2. Run `Price` before publication. With the default
    `INHERIT` policy, pass its `priceRevision` as `expectedPriceRevision` even on the first publish.
    Omitting it gives `STALE_REVISION`. For an unpriced publication choose `EXTERNAL` explicitly.
 4. Call `publish` with current `expectedRevision`, `assignmentRevision`, `expectedValidationRevision`
@@ -424,6 +584,46 @@ In the test account, prepare a published simple product with tracked stock, a un
   "bindings": [{ "fieldId": "material", "mode": "SET", "type": "ENUM", "values": ["ceramic"] }]
 }
 ```
+
+The same steps in GraphQL, as the operator. Each mutation's reply gives the revision the next one needs.
+
+```graphql
+query Requirements($accountId: ID!, $categoryId: String!) {
+  listing { requirements(accountId: $accountId, categoryId: $categoryId) { version digest stale conflict assignmentRevision } }
+}
+mutation Draft($accountId: ID!, $assignmentRevision: Int!, $recordId: ID!, $clientKey: String!) {
+  listing { ensureDraft(accountId: $accountId, assignmentRevision: $assignmentRevision, recordId: $recordId, clientKey: $clientKey) { listingId listingRevision } }
+}
+mutation Save($accountId: ID!, $listingId: ID!, $expectedRevision: Int!, $selection: JSON!) {
+  listing { saveDraft(accountId: $accountId, listingId: $listingId, expectedRevision: $expectedRevision, selection: $selection) { listingId listingRevision } }
+}
+query Validate($accountId: ID!, $listingId: ID!) {
+  listing { validate(accountId: $accountId, listingId: $listingId) { status listingRevision validationRevision errors { code path source } } }
+}
+query Price($accountId: ID!, $listingId: ID!) {
+  listing { priceState(accountId: $accountId, listingId: $listingId) { mode priceRevision conflict } }
+}
+mutation Publish($accountId: ID!, $listingId: ID!, $assignmentRevision: Int!, $clientKey: String!, $expectedRevision: Int!, $expectedValidationRevision: String, $expectedPriceRevision: String) {
+  listing { publish(accountId: $accountId, listingId: $listingId, assignmentRevision: $assignmentRevision, clientKey: $clientKey, expectedRevision: $expectedRevision, expectedValidationRevision: $expectedValidationRevision, expectedPriceRevision: $expectedPriceRevision) { commandId status listingRevision } }
+}
+query Detail($accountId: ID!, $listingId: ID!) {
+  listing { detail(accountId: $accountId, listingId: $listingId) { listingRevision intent externalOfferId } }
+}
+mutation End($accountId: ID!, $listingId: ID!, $assignmentRevision: Int!, $clientKey: String!, $expectedRevision: Int!) {
+  listing { end(accountId: $accountId, listingId: $listingId, assignmentRevision: $assignmentRevision, clientKey: $clientKey, expectedRevision: $expectedRevision) { commandId status listingRevision } }
+}
+query Status($accountId: ID!, $commandId: ID!) {
+  listing { commandStatus(accountId: $accountId, commandId: $commandId) { commandId operation status error { code field } } }
+}
+```
+
+`status` is a guard, not an argument: publish only when `validate` answers `VALID`, and pass its
+`validationRevision` and `listingRevision` as `expectedValidationRevision` and `expectedRevision`. Pass the
+`priceRevision` of `Price` as `expectedPriceRevision`. Before `End` read `Detail` again and pass its
+`listingRevision` as `expectedRevision`. Sending
+`publish` again with the same `clientKey` returns the same `commandId`. These listing `pause`, `resume` and
+`end` mutations queue marketplace commands for one offer. They are not the runtime `PAUSE` and `RESUME` of
+[the installation](#independent-installation-operator-and-worker).
 
 The connector receives the approved content in the claim. It can also query that projection.
 
@@ -449,7 +649,7 @@ query Open($accountId: ID!, $after: String) {
   listing {
     openCommands(accountId: $accountId, first: 20, after: $after) {
       nextCursor
-      items { commandId listingId operation status contractVersion assignmentRevision listingRevision attempt leaseUntil retryAfter }
+      items { commandId accountId listingId operation status contractVersion assignmentRevision listingRevision attempt leaseUntil retryAfter }
     }
   }
 }
@@ -458,7 +658,7 @@ mutation Claim($accountId: ID!, $commandId: ID!, $assignmentRevision: Int!, $lis
   listing {
     claimCommand(accountId: $accountId, commandId: $commandId, assignmentRevision: $assignmentRevision, listingRevision: $listingRevision, contractVersion: $contractVersion) {
       leaseToken payload
-      command { commandId status attempt leaseUntil }
+      command { commandId accountId listingId operation status attempt leaseUntil }
     }
   }
 }
@@ -473,7 +673,10 @@ mutation Report($accountId: ID!, $commandId: ID!, $assignmentRevision: Int!, $li
 ```
 
 `openCommands` lists `PENDING`, `CLAIMED` and `UNKNOWN` commands of the current assignment. Only
-`PENDING` can be claimed. Pass the three numbers of the listed command back unchanged. The payload of
+`PENDING` can be claimed. Pass the three numbers of the listed command back unchanged. In raw GraphQL select
+`accountId`, `listingId` and `operation` yourself, in the claim as well as in the list: the worker
+routes by them. The SDK returns them already. Check its projection at the pinned commit before
+relying on a field you did not select. The payload of
 a priced publication:
 
 ```json

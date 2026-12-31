@@ -126,6 +126,8 @@ lifecycle.status(); // { claimed, stopped, desired, command, unknown, intake, un
 
 Własny `runOnce` przyjmuje funkcję `check(stream, gate)`. Tuż przed przejęciem komendy lub nowym zapisem wywołaj `await gate()`. Wstrzymaj pracę po wyniku fałszywym lub błędzie. Po odczycie sprawdź ponownie termin ważności komendy. Wywołanie `worker.poll()` w środku funkcji zwróci `BUSY`.
 
+Wywołania GraphQL operatora dla powiązania, przeglądu, zatwierdzenia, wznowienia, wstrzymania i unieważnienia klucza, ze zmiennymi i rewizją potrzebną w każdym kroku, są w [transkrypcie instalacji](./GUIDE.pl.md#niezależna-instalacja-operator-i-worker). `PAUSE` i `RESUME` sterują tylko workerem. Wstrzymany worker nadal wysyła sygnały życia. Po unieważnieniu klucza zatrzymuje się i rusza ponownie dopiero po nowym uruchomieniu.
+
 | Sytuacja | Raport |
 | --- | --- |
 | Wstrzymany albo jeszcze bez `RESUME` | Heartbeat. Nic się nie uruchamia |
