@@ -122,10 +122,35 @@ const receipt = await runEffect({ ...options, dispatch });
 - Use a guarded store. Choose one resource for all conflicting writes, a stable operation ID per partition and a SHA-256 fingerprint of the exact immutable request. Retain the original input upstream. The stored fingerprint also binds scope, resource, kind, operation ID and optional cursor. Supply the same inputs on recovery. Serialize cursor deliveries in source order. Use a separate stream for independent writes without a cursor. When a checkpoint is requested, unresolved work in that stream prevents a new dispatch. The optional expectedRevision on begin rejects a stale read in the same transaction that creates the intent.
 - The host supplies `authorize(phase, request)`. Resolve current permissions and return `{ allowed: true, approvalFingerprint, scope, resource }` from trusted identity. Check inspection before cache access, dispatch before intent and again before sending, readback before reconciliation and settlement before commit (INSPECT, DISPATCH, READBACK, SETTLE). Enforce runtime intake and grants independently. Only pass dispatch when permitted. Do not retry transport writes internally.
 - Both callbacks receive `{ scope, resource, operationId, kind, fingerprint }`. Require an independently verified terminal receiver receipt containing exactly those fields plus `receiptId` and `status` (SUCCEEDED or irrevocably REJECTED). Never manufacture proof by echoing the request, inspecting current stock or treating absence as rejection. Bound callback timeouts in the host. Size the lease for worst-case renewal and read latency. The helper measures from the start of renewal, so a slow response can stop dispatch even when the store still considers the lease valid. Inspect the pending intent before resuming. A terminal receipt saves its reference in `result.remoteId` and source in `result.code`. Success advances the cursor atomically when active. Rejection saves FAILED without moving the cursor.
-- During a block, a verified success settles the intent but cannot move the cursor. A receipt with `result.code` equal to `READBACK_DEFERRED` records that fact even on replay. After audited unblocking, take a fresh lease, verify the predecessor and the source order, then commit the missing checkpoint with the current restore ID and expected revision. Skip it if progress has already passed it. Never replay a remote write to repair a cursor.
-- A lost reply, early miss or ambiguous proof returns `{ status: "UNKNOWN" }`. The PENDING intent blocks that resource across claims. Subsequent attempts only read back. On lease, permission or store error stop and inspect durable state. Escalate unresolved operations to an operator with the original identity and independent evidence. Keep runtime UNKNOWN until audited resolution. This helper cannot clear runtime quarantine, prove a restored intent's resource or fence the receiver after a process pause.
+- During a block, a verified success settles the intent but cannot move the cursor. A receipt with `result.code` equal to `READBACK_DEFERRED` or `OPERATOR_DEFERRED` records that fact even on replay. After audited unblocking, take a fresh lease, verify the predecessor and the source order, then commit the missing checkpoint with the current restore ID and expected revision. Skip it if progress has already passed it. Never replay a remote write to repair a cursor.
+- A lost reply, early miss or ambiguous proof returns `{ status: "UNKNOWN" }`. The PENDING intent blocks that resource across claims. Subsequent attempts only read back. On lease, permission or store error stop and inspect durable state. Escalate unresolved operations to an operator with the original identity and independent evidence. Keep runtime UNKNOWN until audited resolution (below). This helper cannot clear runtime quarantine, prove a restored intent's resource or fence the receiver after a process pause.
 
-Run `npm run test:local` for offline SQLite crash and takeover tests.
+### Operator resolution
+
+For a `PENDING` intent that readback cannot settle. It runs the same guarded path as a readback-only `runEffect`: it takes no `dispatch`, creates no intent and cannot settle anything a recovering worker could not.
+
+```js
+import { resolutionDigest, resolveEffect } from "cmssy-connector-progress/recovery";
+
+const receipt = await resolveEffect({
+  store, owner, ttlMs, effect, approvalFingerprint, authorize, // as for runEffect
+  actor, evidenceDigest, authorizeOperator, evidence,
+});
+```
+
+- **Two authorities, both current.** `authorize` is the integration's own and is asked first, with the phases of a recovery (INSPECT, READBACK, SETTLE). `authorizeOperator(phase, request)` is asked at the same three points and must return exactly `{ allowed: true, operation: "effect.resolve", actor, evidenceDigest, scope, resource, operationId, kind, fingerprint }` from the operator's authenticated identity. A worker grant, another actor, other evidence, a different request or any extra field is `UNAUTHORIZED`. An operator grant never replaces a missing integration grant, a lease held by a worker (`LEASE_HELD`) or `requireLease`.
+- **Evidence.** `evidence(request)` reads the entry from the trusted external audit: the request fields plus `status` (SUCCEEDED or irrevocably REJECTED), the receiver's `receiptId`, `actor` and `evidenceDigest`. `evidenceDigest` is the sha256 of the evidence document held there. An all-zero digest, the request fingerprint, the stored intent digest or the approval fingerprint is `INVALID` before anything is claimed. A missing entry, a non-terminal status, no receiver receipt, another actor or digest, or any extra field returns `{ status: "UNKNOWN" }` and the intent stays `PENDING`. Absence never means rejected.
+- **Audit.** The receipt stores `result.code` `OPERATOR` (`OPERATOR_DEFERRED` when a block held the cursor back) and `result.remoteId` = sha256 of `JSON.stringify(["resolution-v1", request, cursor ?? null, status, receiptId, actor, evidenceDigest])`, in the same commit as the outcome. `request` is `{ scope, resource, operationId, kind, fingerprint }` with scope keys in the order `workspaceId, integrationId, environment, accountId, stream` and resource keys `marketplace, environment, sellerId, kind, resourceId`. `status` is the entry's, SUCCEEDED or REJECTED. An auditor recomputes it from the external entry with `resolutionDigest({ effect, status, receiptId, actor, evidenceDigest })` and compares.
+- **Replay.** The first resolution wins. An authorized repeat acquires and releases a new lease, advancing its generation. A busy lease can return `LEASE_HELD`. Replay returns the stored receipt without rereading evidence or changing partition progress. Compare `result.remoteId` with your own digest to learn whether yours is the one recorded. Success advances the cursor as readback does; rejection stores FAILED and leaves it.
+
+Limits:
+
+- The helper checks that the entry matches; it cannot check that the evidence is independent or that the external audit is trustworthy. The host must write the audit entry before calling, from a source other than the request itself.
+- The actor and the evidence digest are not stored as fields, only inside `result.remoteId`. Without the external audit entry the receipt names nobody. The digest is unkeyed: it links the receipt to the entry and proves nothing about who wrote the store.
+- A restored intent that lost its resource is still refused (`INTENT_CONFLICT`); settle it offline as in "Upgrade, rollback and restore".
+- It does not clear runtime quarantine, unblock a partition or commit a deferred checkpoint.
+
+Run `npm run test:local` for offline SQLite crash, takeover and resolution tests, and `npm run mutants:local` to break each resolution guard in a temp copy and see the suite turn red.
 
 ## Persisted data
 
@@ -159,6 +184,8 @@ progressStoreConformance({ name: "sqlite", create: async () => /* new, empty, is
 ```
 
 ## Tests
+
+Run files serially to isolate the SQLite contention and lease timing tests from other suites. The contention test still starts six simultaneous writers and checks every acknowledged write.
 
 ```bash
 npm test          # conformance + MongoDB storage tests

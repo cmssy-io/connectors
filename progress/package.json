@@ -13,10 +13,11 @@
     "./sqlite": "./src/sqlite.mjs"
   },
   "scripts": {
-    "test": "node --test legacy.test.mjs test/*.test.mjs",
+    "test": "node --test --test-concurrency=1 legacy.test.mjs test/*.test.mjs",
     "mutants": "node scripts/mutants.mjs",
+    "mutants:local": "node --test scripts/recovery-mutants.mjs",
     "rehearsal": "node scripts/rehearsal.mjs",
-    "test:local": "node --test legacy.test.mjs test/cli.test.mjs test/sqlite*.test.mjs"
+    "test:local": "node --test --test-concurrency=1 legacy.test.mjs test/cli.test.mjs test/sqlite*.test.mjs"
   },
   "dependencies": {
     "mongodb": "7.10.1"

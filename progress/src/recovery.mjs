@@ -21,7 +21,7 @@ function prepare(effect, owner, ttlMs) {
   return { request, intent: { operationId, kind, fingerprint: digest }, cursor };
 }
 
-async function observe(call, request, phase) {
+async function observe(call, request, source) {
   try {
     const reply = structuredClone(await call(request));
     const { status, receiptId, ...identity } = reply;
@@ -29,7 +29,7 @@ async function observe(call, request, phase) {
     return {
       operationId: request.operationId,
       status: status === "SUCCEEDED" ? "SUCCEEDED" : "FAILED",
-      result: { remoteId: validId("receiptId", receiptId), code: phase },
+      result: { remoteId: validId("receiptId", receiptId), code: source },
     };
   } catch {
     // Includes lost replies, malformed responses and a receiver that has not indexed the write yet.
@@ -38,17 +38,22 @@ async function observe(call, request, phase) {
 }
 
 // One claim per attempt. Omitting dispatch makes this a readback-only recovery.
-export async function runEffect({ store, owner, ttlMs, effect, approvalFingerprint, authorize, dispatch, readback }) {
+export const runEffect = ({ store, owner, ttlMs, effect, approvalFingerprint, authorize, dispatch, readback }) =>
+  run({ store, owner, ttlMs, effect, approvalFingerprint, authorize, dispatch, readback });
+
+// The operator gate is not an option of runEffect, so a worker cannot ask for it.
+async function run({ store, owner, ttlMs, effect, approvalFingerprint, authorize, dispatch, readback }, operator, prepared) {
   if (store.requireLease !== true) fail("LEASE_REQUIRED");
   if (typeof approvalFingerprint !== "string" || !PATTERNS.digest.test(approvalFingerprint)) fail("INVALID");
-  const { request, intent, cursor } = prepare(effect, owner, ttlMs);
+  const { request, intent, cursor } = prepared ?? prepare(effect, owner, ttlMs);
   const { scope, resource, operationId } = request;
 
   async function check(phase) {
     try {
       const current = await authorize(phase, request);
       if (current.allowed === true && current.approvalFingerprint === approvalFingerprint &&
-          isDeepStrictEqual(current.scope, scope) && isDeepStrictEqual(current.resource, resource)) return;
+          isDeepStrictEqual(current.scope, scope) && isDeepStrictEqual(current.resource, resource) &&
+          (!operator || await operator(phase, request) === true)) return;
     } catch {
       // Authentication errors can carry credentials.
     }
@@ -95,11 +100,11 @@ export async function runEffect({ store, owner, ttlMs, effect, approvalFingerpri
     const now = Date.now();
     if (now < started || now - started >= ttlMs || performance.now() - monotonic >= ttlMs)
       fail("LEASE_EXPIRED");
-    const outcome = await observe(existing ? readback : dispatch, request, phase);
+    const outcome = await observe(existing ? readback : dispatch, request, operator ? "OPERATOR" : phase);
     if (!outcome) return { status: "UNKNOWN" };
     await check("SETTLE");
     if (cursor !== undefined && head.mode === "BLOCKED" && outcome.status === "SUCCEEDED")
-      outcome.result.code = "READBACK_DEFERRED";
+      outcome.result.code += "_DEFERRED";
     await part.commit({
       restoreId, expectedRevision: revision, outcomes: [outcome],
       cursor: outcome.status === "SUCCEEDED" && head.mode === "ACTIVE" ? cursor : undefined,
@@ -108,4 +113,43 @@ export async function runEffect({ store, owner, ttlMs, effect, approvalFingerpri
   } finally {
     await store.release(fence);
   }
+}
+
+const RESOLVE = "effect.resolve";
+const auditOf = (request, cursor, { status, receiptId, actor, evidenceDigest }) =>
+  createHash("sha256").update(JSON.stringify(["resolution-v1", request, cursor ?? null, status, receiptId, actor, evidenceDigest])).digest("hex");
+
+// What a resolved receipt stores in result.remoteId. An auditor recomputes it from the external audit entry.
+export function resolutionDigest({ effect, status, receiptId, actor, evidenceDigest }) {
+  const { request, cursor } = prepare(effect, validId("actor", actor), 1);
+  if (!["SUCCEEDED", "REJECTED"].includes(status) || typeof evidenceDigest !== "string" || !PATTERNS.digest.test(evidenceDigest))
+    fail("INVALID");
+  return auditOf(request, cursor, { status, receiptId: validId("receiptId", receiptId), actor, evidenceDigest });
+}
+
+// Settles a PENDING intent from an external audit entry. It reads, it never sends.
+export async function resolveEffect({ store, owner, ttlMs, effect, approvalFingerprint, authorize, actor, evidenceDigest, authorizeOperator, evidence }) {
+  validId("actor", actor);
+  const prepared = prepare(effect, owner, ttlMs);
+  const { request, intent, cursor } = prepared;
+  // A zero digest or one of the request's own fingerprints points at no evidence.
+  if (typeof evidenceDigest !== "string" || !PATTERNS.digest.test(evidenceDigest) || /^0+$/.test(evidenceDigest) ||
+      [request.fingerprint, intent.fingerprint, approvalFingerprint].includes(evidenceDigest) || typeof evidence !== "function")
+    fail("INVALID");
+
+  // Checked after the integration's own authority at every phase. It adds a condition and replaces none.
+  async function operator(phase, target) {
+    const { allowed, operation, actor: grantee, evidenceDigest: approved, ...granted } = await authorizeOperator(phase, target);
+    return allowed === true && operation === RESOLVE && grantee === actor && approved === evidenceDigest &&
+      isDeepStrictEqual(granted, target);
+  }
+
+  async function readback(target) {
+    const { actor: recorder, evidenceDigest: recorded, ...reply } = structuredClone(await evidence(target));
+    if (recorder !== actor || recorded !== evidenceDigest) return null;
+    const receiptId = validId("receiptId", reply.receiptId);
+    return { ...reply, receiptId: auditOf(target, cursor, { status: reply.status, receiptId, actor, evidenceDigest }) };
+  }
+
+  return run({ store, owner, ttlMs, approvalFingerprint, authorize, readback }, operator, prepared);
 }

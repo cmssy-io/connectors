@@ -4,7 +4,7 @@ import { after, test } from "node:test";
 import { Collection, Long, MongoClient, ObjectId } from "mongodb";
 import { leaseConformance } from "../conformance/lease.mjs";
 import { openMongoProgressStore } from "../src/index.mjs";
-import { runEffect } from "../src/recovery.mjs";
+import { resolutionDigest, resolveEffect, runEffect } from "../src/recovery.mjs";
 
 // Pinned on purpose: these tests may only ever touch new random databases on the local replica.
 const client = new MongoClient("mongodb://127.0.0.1:27318/?directConnection=true", { serverSelectionTimeoutMS: 5000 });
@@ -157,4 +157,40 @@ test("reopening Mongo after an accepted write cannot release a stock resource on
   assert.equal((await store.scope(scope).read()).cursor, "after-1");
   assert.deepEqual(await runEffect(retry), recovered, "redelivery reads the durable receipt");
   assert.equal(remote.length, 1, "neither restart nor the competing write may dispatch again");
+});
+
+test("Mongo persists one operator resolution across restarts and revocation", async () => {
+  const store = await fresh({ requireLease: true });
+  const request = { ...intent("order-1"), kind: "order.import", scope: SCOPE, resource: RESOURCE };
+  const effect = { ...request, cursor: "after-1" };
+  const approvalFingerprint = "b".repeat(64);
+  const grant = { allowed: true, operation: "effect.resolve", actor: "op-2", evidenceDigest: "c".repeat(64), ...request };
+  const entry = { ...request, actor: grant.actor, evidenceDigest: grant.evidenceDigest, receiptId: "order-42", status: "SUCCEEDED" };
+  const worker = {
+    store, effect, approvalFingerprint, owner: "worker", ttlMs: 30000,
+    authorize: () => ({ allowed: true, approvalFingerprint, scope: SCOPE, resource: RESOURCE }),
+  };
+  let sends = 0;
+  let reads = 0;
+  const dispatch = () => { sends++; return null; };
+  assert.equal((await runEffect({ ...worker, dispatch })).status, "UNKNOWN");
+  const operator = {
+    ...worker, owner: "console", actor: grant.actor, evidenceDigest: grant.evidenceDigest,
+    authorizeOperator: () => grant, evidence() { reads++; return entry; },
+  };
+  await assert.rejects(resolveEffect({
+    ...operator, authorizeOperator: phase => phase === "SETTLE" ? { ...grant, allowed: false } : grant,
+  }), { code: "UNAUTHORIZED" });
+  const part = store.scope(SCOPE);
+  assert.equal((await part.read()).cursor, null);
+  assert.equal((await part.receipt(request.operationId)).status, "PENDING");
+  const settled = await resolveEffect(operator);
+  assert.deepEqual(settled.result, { code: "OPERATOR", remoteId: resolutionDigest({ ...entry, effect }) });
+  const reopened = await open(names.get(store), { requireLease: true });
+  await assert.rejects(resolveEffect({
+    ...operator, store: reopened, authorizeOperator: () => ({ ...grant, allowed: false }),
+  }), { code: "UNAUTHORIZED" });
+  assert.deepEqual(await runEffect({ ...worker, store: reopened, dispatch }), settled);
+  assert.equal((await reopened.scope(SCOPE).read()).cursor, "after-1");
+  assert.deepEqual([sends, reads], [1, 2]);
 });
