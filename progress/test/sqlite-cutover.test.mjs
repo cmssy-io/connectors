@@ -318,6 +318,7 @@ test("credential references: both expected references must be present and resolv
 test("handoff refuses while a refresh is unresolved or any old owner still holds a lease", async (t) => {
   const env = await rig(t);
   env.machine.refresh.unresolved = true;
+  await refusal(env.machine.refresh.stop(), "REFRESH_UNRESOLVED");
   await refusal(cutover(env), "REFRESH_UNRESOLVED");
   assert.equal(readdirSync(env.dir).some((f) => f.endsWith("backup.json")), false, "nothing exported before the refresh settles");
   assert.deepEqual(await peek(source(env), modes), ["ACTIVE/null", "ACTIVE/null"]);
@@ -339,6 +340,7 @@ test("machine reconstruction keeps the disabled marker, the restored path and an
   assert.equal(rebuilt.refresh.unresolved, true, "survives reconstruction");
   assert.equal(rebuilt.worker.path, source(env), "the saved path wins over the constructor argument");
   env.machine = rebuilt;
+  await refusal(rebuilt.refresh.stop(), "REFRESH_UNRESOLVED");
   await refusal(cutover(env), "REFRESH_UNRESOLVED");
   assert.equal(existsSync(env.cloud.path), false, "no premature handover while the refresh is stopped and unresolved");
   rebuilt.refresh.unresolved = false;
@@ -557,6 +559,130 @@ test("destination: a cloud path changed on one side is refused before anything m
   const restored = join(live.dir, "restored.db");
   await refusal(rollback(live, restored), "DESTINATION_MISMATCH");
   assert.deepEqual([live.cloud.writer.running, live.cloud.writer.admitting, existsSync(restored)], [true, true, false], "the cloud writer was not touched");
+});
+
+test("startup gate: no writer sends before both owners can start", async (t) => {
+  const env = await rig(t);
+  await env.machine.worker.stop();
+  await env.machine.refresh.stop();
+  const fresh = new Machine(env.dir, source(env));
+  let outcome;
+  fresh.refresh.start = async () => {
+    outcome = await fresh.worker.send(scope("offers"), "op-in-boot", env.receiver).then((r) => r.status, (err) => err.code);
+    throw new CutoverError("WRITER_ALIVE");
+  };
+  await refusal(fresh.boot(), "WRITER_ALIVE");
+  assert.equal(outcome, "ADMISSION_CLOSED");
+  assert.equal(env.receiver.calls, 0);
+  assert.equal(await peek(source(env), (s) => receiptOf(s, "op-in-boot")), undefined);
+});
+
+test("startup gate: an existing unresolved refresh prevents a fresh boot", async (t) => {
+  const env = await rig(t);
+  await env.machine.worker.stop();
+  await env.machine.refresh.stop();
+  env.machine.refresh.unresolved = true;
+  await refusal(env.machine.boot(), "REFRESH_UNRESOLVED");
+  assert.equal(writers(env, "seller"), 0);
+});
+
+test("verified state: re-blocking and reopening the first partition changes its evidence", async (t) => {
+  const env = await rig(t);
+  env.beforeUnblock = async (n) => {
+    if (n !== 1) return;
+    await rogue(env.cloud.path, async (part) => {
+      const first = part(scope("offers"));
+      const { revision, restoreId } = await first.read();
+      await first.block({ restoreId, expectedRevision: revision, reason: "OPERATOR" });
+      await first.unblock({ restoreId, expectedRevision: revision + 1, evidence: sha("other") });
+    }, { lease: false });
+  };
+  await refusal(cutover(env), "SNAPSHOT_DRIFT");
+  assert.equal(ledgerStatus(source(env)), "AMBIGUOUS");
+  assert.deepEqual(await peek(env.cloud.path, modes), ["BLOCKED/OPERATOR", "BLOCKED/OPERATOR"]);
+});
+
+test("pinned destination: seller read cannot redirect the writer to an empty store", async (t) => {
+  const env = await rig(t);
+  const target = env.cloud.path;
+  const read = env.readOffers;
+  env.readOffers = () => {
+    env.cloud.writer.path = join(env.dir, "wrong.db");
+    return read();
+  };
+  await refusal(cutover(env), "DESTINATION_MISMATCH");
+  assert.equal(writers(env, "seller"), 0);
+  assert.equal(existsSync(env.cloud.writer.path), false);
+  assert.deepEqual(await peek(target, modes), ["BLOCKED/RESTORED", "BLOCKED/RESTORED"]);
+});
+
+test("pinned destination: a late config change re-blocks only the original destination", async (t) => {
+  const env = await rig(t);
+  const target = env.cloud.path;
+  const start = env.cloud.refresh.start.bind(env.cloud.refresh);
+  env.cloud.refresh.start = async () => {
+    await start();
+    retryAt(env, "wrong.db");
+  };
+  await refusal(cutover(env), "DESTINATION_MISMATCH");
+  assert.equal(ledgerStatus(source(env)), "ACTIVATION_FAILED");
+  assert.equal(writers(env, "seller"), 0);
+  assert.equal(existsSync(env.cloud.path), false);
+  assert.deepEqual(await peek(target, modes), ["BLOCKED/OPERATOR", "BLOCKED/OPERATOR"]);
+});
+
+test("target refresh: pre-existing uncertainty leaves the current writer untouched", async (t) => {
+  const env = await rig(t);
+  env.cloud.refresh.unresolved = true;
+  await refusal(cutover(env), "REFRESH_UNRESOLVED");
+  assert.equal(env.machine.agent().disabled, false);
+  assert.equal(env.machine.worker.admitting && env.machine.worker.running, true);
+  assert.equal(existsSync(env.cloud.path), false);
+});
+
+test("target refresh: a flag that appears during start keeps admission closed", async (t) => {
+  const env = await rig(t);
+  const start = env.cloud.refresh.start.bind(env.cloud.refresh);
+  env.cloud.refresh.start = async () => {
+    await start();
+    env.cloud.refresh.unresolved = true;
+  };
+  await refusal(cutover(env), "REFRESH_UNRESOLVED");
+  assert.equal(ledgerStatus(source(env)), "ACTIVATION_FAILED");
+  assert.equal(writers(env, "seller"), 0);
+  assert.equal(env.cloud.writer.admitting, false);
+  assert.deepEqual(await peek(env.cloud.path, modes), ["BLOCKED/OPERATOR", "BLOCKED/OPERATOR"]);
+});
+
+test("rollback gate: changing every configured path cannot abandon the live store", async (t) => {
+  const env = await rig(t);
+  await ok(cutover(env));
+  const live = env.cloud.path;
+  await ok(env.cloud.writer.send(scope("offers"), "op-latest", env.receiver));
+  retryAt(env, "other.db");
+  const restored = join(env.dir, "restored.db");
+  await refusal(rollback(env, restored), "DESTINATION_MISMATCH");
+  assert.equal(env.cloud.writer.running && env.cloud.writer.admitting, true);
+  assert.equal(existsSync(restored), false);
+  assert.equal((await peek(live, (s) => receiptOf(s, "op-latest"))).status, "SUCCEEDED");
+  await env.cloud.writer.stop();
+  await env.cloud.refresh.stop();
+  await (await openSqliteProgressStore({ path: env.cloud.path })).close();
+  await refusal(rollback(env, restored), "DESTINATION_MISMATCH");
+  assert.equal(env.machine.agent().disabled, true);
+});
+
+test("rollback gate: unknown refresh during reference checks cannot enable the old machine", async (t) => {
+  const env = await rig(t);
+  await ok(cutover(env));
+  const restored = join(env.dir, "restored.db");
+  env.hasRef = async () => {
+    env.cloud.refresh.unresolved = true;
+    return true;
+  };
+  await refusal(rollback(env, restored), "REFRESH_UNRESOLVED");
+  assert.equal(env.machine.agent().disabled, true);
+  assert.equal(existsSync(restored), false);
 });
 
 test("partial boot: a refresh lease held elsewhere leaves no writer running, leased or admitting", async (t) => {

@@ -146,7 +146,8 @@ export class Worker {
   openAdmission = () => (this.admitting = true);
   async start() {
     assertActive(this.path); // durable, source-level: a lost LaunchAgent marker does not matter
-    this.store = await openSqliteProgressStore({ path: this.path, requireLease: true });
+    this.openedPath = resolve(this.path);
+    this.store = await openSqliteProgressStore({ path: this.openedPath, requireLease: true });
     try {
       this.fence = await this.claim();
     } catch (error) {
@@ -220,15 +221,21 @@ export class Machine {
   }
   async boot() {
     if (this.agent().disabled) return 0;
+    const path = resolve(this.agent().path);
+    const check = () => {
+      if (this.agent().disabled || resolve(this.agent().path) !== path) throw new CutoverError("DESTINATION_MISMATCH");
+      checkOwners(path, this.worker, this.refresh, "refresh-unresolved");
+    };
+    for (const w of [this.worker, this.refresh]) w.closeAdmission();
     try {
+      check();
       await this.worker.start();
+      check();
       await this.refresh.start();
+      check();
     } catch (error) {
-      // Partial start: never leave one owner running, holding a lease or admitting sends.
-      for (const w of [this.worker, this.refresh]) {
-        w.closeAdmission();
-        await w.stop().catch(() => w.kill());
-      }
+      // Both owners are still closed, including while the first lease is held.
+      for (const w of [this.worker, this.refresh]) await w.stop().catch(() => w.kill());
       throw error;
     }
     this.worker.openAdmission();
@@ -243,9 +250,29 @@ export class Machine {
 }
 
 // The workers must run on the very file the transfer fills; a path changed on one side would start them on an empty store.
-const sameDestination = ({ path, writer, refresh }) =>
-  [writer, refresh].every((w) => resolve(w.path) === resolve(path)) &&
-  resolve(refresh.flagFile) === resolve(path, "..", "cloud-refresh-unresolved");
+function checkOwners(path, writer, refresh, flag) {
+  if ([writer, refresh].some((w) => resolve(w.path) !== path || (w.running && w.openedPath !== path)) ||
+      !refresh.flagFile || resolve(refresh.flagFile) !== resolve(path, "..", flag))
+    throw new CutoverError("DESTINATION_MISMATCH");
+  if (refresh.unresolved) throw new CutoverError("REFRESH_UNRESOLVED");
+}
+
+// Keep the original file and worker references even if an asynchronous callback edits the configuration.
+function pinTransfer(env) {
+  const { machine, cloud } = env;
+  const { writer, refresh } = cloud;
+  const path = resolve(cloud.path);
+  const mac = resolve(machine.agent().path);
+  const check = () => {
+    if (env.cloud !== cloud || env.machine !== machine || cloud.writer !== writer || cloud.refresh !== refresh ||
+        resolve(cloud.path) !== path || resolve(machine.agent().path) !== mac)
+      throw new CutoverError("DESTINATION_MISMATCH");
+    checkOwners(path, writer, refresh, "cloud-refresh-unresolved");
+    checkOwners(mac, machine.worker, machine.refresh, "refresh-unresolved");
+  };
+  check();
+  return { path, writer, refresh, mac, check };
+}
 
 const cli = (...args) => {
   try {
@@ -377,23 +404,24 @@ async function settle(from, to, transferId) {
 async function block(path, owner, reason) {
   const store = await openSqliteProgressStore({ path, requireLease: true });
   try {
-    const fences = await claimBoth(store, owner);
+    // A quarantined refresh lease can outlive its process. Only the seller lease governs partition writes.
+    const seller = await store.claim({ resource: RESOURCE("seller"), owner, ttlMs: 60000 }).catch(held);
     for (const p of (await store.snapshot()).partitions) {
-      const part = store.scope(p.scope, fences.seller);
+      const part = store.scope(p.scope, seller);
       const { mode, revision, restoreId } = await part.read();
       if (mode === "ACTIVE") await part.block({ ...(restoreId && { restoreId }), expectedRevision: revision, reason });
     }
-    await store.release(fences.seller);
-    await store.release(fences.refresh);
+    await store.release(seller);
   } finally {
     await store.close();
   }
 }
 
 // Move ownership from one SQLite file to another. Nothing here dispatches an effect.
-async function transfer({ from, to, dir, label, env, log }) {
+async function transfer({ from, to, dir, label, env, log, check }) {
   const { receiver, readOffers } = env;
   await checkRefs(env); // before anything is sealed: both expected references, each resolving
+  check();
   const transferId = randomBytes(8).toString("hex");
   const sealed = await seal(from, to, transferId, env);
   log.add(`${label}.sealed`, { digest: sealed.slice(0, 12), transfer: log.tag(transferId) });
@@ -420,6 +448,7 @@ async function transfer({ from, to, dir, label, env, log }) {
       log.add(`${label}.readonly-check`, { offers: `${seller.found}/${EXPECTED_OFFERS}`, ok: seller.ok });
       if (!seller.ok) throw new CutoverError("SELLER_MISMATCH", seller.found);
       // The verified snapshot is what we unblock: anything that moved since (even inside readOffers) is refused.
+      check();
       const fresh = await store.snapshot();
       const drift = fresh.partitions.length !== after.partitions.length || fresh.partitions.some((p, i) => p.revision !== after.partitions[i].revision || p.mode !== "BLOCKED") || contentDigest(fresh) !== contentDigest(after);
       if (drift) throw new CutoverError("SNAPSHOT_DRIFT");
@@ -429,12 +458,18 @@ async function transfer({ from, to, dir, label, env, log }) {
       try {
         for (const [i, p] of after.partitions.entries()) {
           await env.beforeUnblock?.(i);
+          check();
           await store.scope(p.scope, fences.seller).unblock({ restoreId: p.restoreId, expectedRevision: p.revision, evidence });
           done.push(p);
         }
         // An already unblocked partition may have changed while the rest was being unblocked.
         const final = await store.snapshot();
-        if (final.partitions.length !== after.partitions.length || final.partitions.some((p) => p.mode !== "ACTIVE") || contentDigest(final) !== contentDigest(after)) throw new CutoverError("SNAPSHOT_DRIFT");
+        check();
+        const moved = final.partitions.length !== after.partitions.length ||
+            final.partitions.some((p, i) => p.mode !== "ACTIVE" || p.evidence !== evidence ||
+              p.revision !== after.partitions[i].revision + 1 || p.restoreId !== after.partitions[i].restoreId) ||
+            contentDigest(final) !== contentDigest(after);
+        if (moved) throw new CutoverError("SNAPSHOT_DRIFT");
       } catch (error) {
         for (const p of done) {
           const part = store.scope(p.scope, fences.seller);
@@ -459,8 +494,7 @@ async function transfer({ from, to, dir, label, env, log }) {
 }
 
 // Partial start: stop what runs, keep admission closed, block the destination, and record that nobody may retry.
-async function failActivation(env, result, error) {
-  const { cloud, log } = env;
+async function failActivation(cloud, log, result, error) {
   // Admission was closed before the transfer and opens only after both owners started, so it is still closed here.
   for (const w of [cloud.writer, cloud.refresh]) await w.stop().catch(() => w.kill());
   advance(result.from, result.transferId, "ACTIVATION_FAILED");
@@ -470,11 +504,11 @@ async function failActivation(env, result, error) {
 
 // env: { machine, cloud: { path, writer, refresh }, dir, receiver, readOffers, refs, hasRef, expected, log }
 export async function cutover(env) {
-  const { machine, cloud, dir, log } = env;
-  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");
+  const { machine, dir, log } = env;
   // A duplicate cutover is refused before it touches anything, so a healthy cloud writer keeps admitting.
-  const claimed = readLedger(machine.worker.path);
+  const claimed = readLedger(machine.agent().path);
   if (claimed && claimed.status !== "ABORTED") throw new CutoverError("TRANSFER_CLAIMED");
+  const cloud = pinTransfer(env);
   machine.setAgent(true);
   if (!machine.agent().disabled) throw new CutoverError("AGENT_NOT_DISABLED");
   log.add("agent.disabled", { persisted: true });
@@ -483,12 +517,15 @@ export async function cutover(env) {
   await machine.refresh.stop();
   if (machine.worker.running || machine.refresh.running) throw new CutoverError("WRITER_ALIVE");
   log.add("old.stopped", { writer: false, refreshOwner: false });
-  const result = await transfer({ from: machine.worker.path, to: cloud.path, dir, label: `cutover-${env.attempt ?? 1}`, env, log });
+  const result = await transfer({ from: cloud.mac, to: cloud.path, dir, label: `cutover-${env.attempt ?? 1}`, env, log, check: cloud.check });
   try {
+    cloud.check();
     await cloud.writer.start();
+    cloud.check();
     await cloud.refresh.start();
+    cloud.check();
   } catch (error) {
-    await failActivation(env, result, error);
+    await failActivation(cloud, log, result, error);
     throw error;
   }
   cloud.writer.openAdmission();
@@ -498,14 +535,24 @@ export async function cutover(env) {
 }
 
 export async function rollback(env, restoredPath) {
-  const { machine, cloud, dir, log } = env;
-  if (!sameDestination(cloud)) throw new CutoverError("DESTINATION_MISMATCH");
+  const { machine, dir, log } = env;
+  const cloud = pinTransfer(env);
+  const ledger = readLedger(cloud.mac);
+  if (ledger?.status !== "ENABLED" || ledger.destination !== place(cloud.path) || !existsSync(cloud.path))
+    throw new CutoverError("DESTINATION_MISMATCH");
   for (const w of [cloud.writer, cloud.refresh]) w.closeAdmission();
   await cloud.writer.stop();
   await cloud.refresh.stop();
   log.add("cloud.stopped", { writer: false, refreshOwner: false });
-  const result = await transfer({ from: cloud.path, to: restoredPath, dir, label: `rollback-${env.attempt ?? 1}`, env, log });
-  machine.setPath(restoredPath);
+  const restored = resolve(restoredPath);
+  const result = await transfer({ from: cloud.path, to: restored, dir, label: `rollback-${env.attempt ?? 1}`, env, log, check: cloud.check });
+  try {
+    cloud.check();
+  } catch (error) {
+    await failActivation({ path: restored, writer: machine.worker, refresh: machine.refresh }, log, result, error);
+    throw error;
+  }
+  machine.setPath(restored);
   machine.setAgent(false);
   log.add("agent.enabled", { path: "restored" });
   return result;

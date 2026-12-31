@@ -18,7 +18,7 @@ CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrenc
 | Refresh owner | an unresolved refresh is refused whether the refresh worker is running, stopped or its lease expired; it is never replayed | `REFRESH_UNRESOLVED` |
 | Stopped | the cutover must claim the writer **and** refresh leases on the old store, so an unknown process holding one is detected | `WRITER_ALIVE` |
 | References | both expected references (and nothing else) must be listed and resolve; `hasRef` may be async and only a literal `true` counts (a rejected, thrown or truthy non-boolean answer fails); checked before anything is sealed | `CREDENTIAL_REF_MISSING` |
-| Destination | the cloud writer and refresh owner must run on the very file the transfer fills (`cloud.path`); checked first, for cutover and rollback, before anything is touched | `DESTINATION_MISMATCH` |
+| Destination | the handoff pins the destination and checks both workers against that path before transfer, after asynchronous reads and during startup. Failure cleanup targets the pinned file | `DESTINATION_MISMATCH` |
 | Duplicate | a second cutover of a claimed source is refused before it disables, closes admission or stops anything, so a healthy cloud writer keeps sending | `TRANSFER_CLAIMED` |
 | Identity | every source partition has the exact expected workspace, integration, environment and account; checked before sealing | `SCOPE_MISMATCH` |
 | Ownership ledger | `<store>.owner.json` is created exclusively next to the source. It names the one transfer (id, destination) that owns the move | `TRANSFER_CLAIMED` |
@@ -30,13 +30,13 @@ CUTOVER_MUTANTS=drift,reboot node --experimental-sqlite --test --test-concurrenc
 | Cursor | each partition cursor equals the receiver's confirmed checkpoint | `CURSOR_DIRTY` |
 | Read-only check | seller, workspace and exactly 12 well-formed, unique offers map 12/12 to the stored mappings of the `offers` stream; stored mappings without a listed offer, or mappings in another stream, fail; the check has a read function only | `SELLER_MISMATCH` |
 | Pin | the unblock uses the revisions of the verified snapshot. A partition that moved (even inside the read callback) is refused before and, if it moves later, during the loop | `SNAPSHOT_DRIFT`, `REVISION_CONFLICT` |
-| Enable | partitions unblocked with an evidence digest. After the loop the whole store is re-read: a changed, extra or still blocked partition is `SNAPSHOT_DRIFT`. Any failure blocks the already unblocked ones again and marks the transfer `AMBIGUOUS` | `SNAPSHOT_DRIFT` |
-| Boot | a Mac start is all or nothing: if the refresh owner cannot start (lease held) the writer is stopped, its lease released and admission closed | - |
-| Refresh flag | a refresh owner (Mac or cloud) must be built with a durable unresolved flag file; a replacement worker sharing the file still blocks a rollback | `FLAG_REQUIRED`, `REFRESH_UNRESOLVED` |
+| Enable | partitions unblocked with an evidence digest. A final read verifies the content digest, partition count, restore ids, evidence and exactly one revision advance per partition. Any failure blocks the already unblocked ones again and marks the transfer `AMBIGUOUS` | `SNAPSHOT_DRIFT` |
+| Boot | the Mac closes dispatch before starting either owner. Both must hold leases and pass the final checks before admission opens | - |
+| Refresh flag | both sides check their durable refresh flags before moving, after reference and seller reads, and before enabling dispatch. A pending outcome blocks the handoff even after worker replacement | `FLAG_REQUIRED`, `REFRESH_UNRESOLVED` |
 | Activation | cloud admission stays closed until writer **and** refresh owner both started. A partial start stops both, keeps admission closed, blocks the destination (`OPERATOR`) and records `ACTIVATION_FAILED` | - |
 | Dispatch | a replay of an already known operation id returns the stored receipt and is **not** sent again (the receiver counts invocations) | - |
 | Stale fence | a writer that lost its fence re-claims and retries the same operation id once; a contested lease surfaces `LEASE_HELD`; other refusals do not re-claim | - |
-| Rollback | the same transfer in reverse, from the stopped and sealed cloud store into a new file; the Mac agent is re-enabled last | same codes |
+| Rollback | before stopping the live writer, verify the enabled source ledger names the cloud file. Restore from the stopped, sealed store to a new file. Recheck both refresh flags before re-enabling the Mac | same codes |
 
 ### Ledger states
 
