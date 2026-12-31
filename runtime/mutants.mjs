@@ -63,7 +63,7 @@ const MUTANTS = [
   ["command frozen", "Object.freeze(next.command);", ""],
   ["runOnce reports UNKNOWN", 'return report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams }, usage);', "continue;"],
   ["runOnce persists intent", 'await heartbeat("RUNNING", 1);', ""],
-  ["runOnce serializes checks", "exclusive(() => pass(check))", "pass(check)"],
+  ["runOnce serializes checks", "exclusive(() => pass(check, stopOnRateLimit, controlOnly))", "pass(check, stopOnRateLimit, controlOnly)"],
   ["runOnce checks PAUSE between streams", "if (view.version !== start.version)", "if (false)"],
   ["runOnce leaves RECOVER outstanding", 'if (uncertain) return heartbeat("UNKNOWN", outstanding);\n    if (outstanding)', 'if (uncertain) return report({ observed: "UNKNOWN", inFlight: 0, ack: true, streams: [] });\n    if (outstanding)'],
   ["report response keeps version", "if (report && next.version !== previous.version) return false;", ""],
