@@ -222,6 +222,6 @@ The lifecycle fixtures run for both hosting modes. `lifecycle:mutants` drops one
 ## Limits
 
 - The doctor cannot prove a guarantee and manifest v1 has no field for one. The host supplies the class.
-- The lifecycle reports work in flight as zero after a turn. An adapter with asynchronous receipts needs its own count.
+- A confirmed pending receipt reports `UNAVAILABLE` with a backlog until the next permitted read. An uncertain effect reports `UNKNOWN` and needs reconciliation. A pause can park an unsent claim.
 - `verifySignal` is checked against the frozen signature vector, not against a live delivery.
 - Nothing here runs against a real marketplace.

@@ -222,6 +222,6 @@ Fixtures cyklu życia działają dla obu trybów hostingu. `lifecycle:mutants` u
 ## Ograniczenia
 
 - Doctor nie może udowodnić gwarancji, a manifest v1 nie ma na nią pola. Klasę podaje host.
-- Cykl życia po przebiegu zgłasza zero prac w toku. Adapter z asynchronicznymi kwitami potrzebuje własnego licznika.
+- Gdy dostawca potwierdzi przyjęcie żądania i wyznaczy kolejny odczyt, worker zgłasza `UNAVAILABLE` i liczbę oczekujących operacji. Niepewny wynik oznacza `UNKNOWN` i wymaga wyjaśnienia. Pauza może zatrzymać niewysłaną komendę.
 - `verifySignal` jest sprawdzany wobec zamrożonego wektora podpisu, nie wobec dostawy na żywo.
 - Nic tutaj nie działa na prawdziwym marketplace.

@@ -687,6 +687,30 @@ test("an expired pre-dispatch rejection cannot strand the next command", async (
   [[first.commandId], "COMMAND_LEASE_LOST", "SUCCEEDED", 1, 0]);
 });
 
+test("a verified delayed receipt is polled on a later runtime turn without dispatching twice", async (t) => {
+  const { queue, start, managed, calls, head, world } = await setup(t);
+  const { commandId } = queue();
+  world.failOnce("marketplace.apply:after");
+  const result = world.marketplace.result;
+  let retryAt;
+  world.marketplace.result = async (...args) => {
+    const receipt = await result(...args);
+    if (retryAt) return receipt;
+    retryAt = world.clock().getTime() + 90_000;
+    return null;
+  };
+  world.marketplace.pendingUntil = async () => retryAt;
+  const { life, model } = await resumeManaged({ start, managed });
+  await life.turn();
+  await life.turn();
+  const view = model.operator.runtime();
+  assert.deepEqual([view.unknown, view.streams[0]?.backlog, calls.reads.length, (await head()).pending], [false, 1, 1, 1]);
+  for (let n = 0; n < 90; n++) world.clock();
+  await life.turn();
+  assert.deepEqual([calls.sends.length, calls.reads.length, (await head()).pending,
+    world.operator.command(commandId).status], [1, 2, 0, "SUCCEEDED"]);
+});
+
 test("a deferred receipt can outlive a worker lease but each read has a short deadline", async (t) => {
   const { queue, start, calls, head, world } = await setup(t);
   const { commandId } = queue();

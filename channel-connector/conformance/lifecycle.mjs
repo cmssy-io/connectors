@@ -256,12 +256,30 @@ export function defineLifecycleConformance({ createLifecycle }) {
       assert.equal(life.status().unknown, true);
     });
 
+    for (const fault of ["denied", "mismatched"]) it(`a ${fault} claim lookup remains recoverable`, async () => {
+      const { world, life, commandId } = await running();
+      world.failOnce("cmssy.claimCommand:before");
+      const read = world.cmssy.listings.command;
+      if (fault === "denied") world.failOnce("cmssy.command:before", Object.assign(new Error("denied"), { code: "FORBIDDEN" }));
+      else world.cmssy.listings.command = async (args) => ({ ...await read(args), accountId: "other" });
+      await life.turn();
+      assert.equal(world.operator().unknown, true);
+      assert.equal(world.command(commandId), "PENDING");
+      world.cmssy.listings.command = read;
+      world.request("RECOVER");
+      await life.turn();
+      assert.equal(world.operator().command, null);
+      assert.deepEqual(world.local(), ["REFUSED"]);
+      assert.equal(world.writes, 0);
+    });
+
     it("a lost lease ends the batch before the next write", async () => {
       const { world, life, commandId } = await running();
       const later = world.queue("MUG-2");
       world.at("cmssy.openCommands:after", () => { world.time.ms += 90_001; });
       await assert.rejects(life.turn(), { code: "LEASE_EXPIRED" });
       assert.equal(world.writes, 0, "A session past its lease still dispatched a command.");
+      assert.deepEqual(world.local(), [], "A lost session must not even start a local claim.");
       assert.deepEqual([world.command(commandId), world.command(later)], ["PENDING", "PENDING"]);
     });
 
@@ -403,14 +421,15 @@ export function defineLifecycleConformance({ createLifecycle }) {
         first.then(() => assert.fail("RECOVER completed without starting the readback.")),
         sleep(1500, undefined, { ref: false }).then(() => assert.fail("RECOVER did not start the readback.")),
       ]);
-      const calls = world.runtime.calls.length;
+      const polls = () => world.runtime.calls.filter(({ field }) => field === "pollRuntime").length;
+      const calls = polls();
       const second = life.turn();
       await sleep(20);
-      const duringRead = world.runtime.calls.length;
+      const duringRead = polls();
       release();
       await Promise.all([first, second]);
       assert.equal(duringRead, calls, "The second turn polled while RECOVER was reading.");
-      assert.ok(world.runtime.calls.length > calls, "The queued turn never ran.");
+      assert.ok(polls() > calls, "The queued turn never ran.");
       assert.equal(most, 1, "A second turn read back beside the first.");
     });
 

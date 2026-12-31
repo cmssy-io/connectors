@@ -67,7 +67,9 @@ export function createLifecycle({ connector, ...session }) {
       // PAUSE can park a claim before dispatch. The runtime drops this
       // interrupted sample and acknowledges the pause on its next turn.
       const paused = worker.state().view.command?.action === "PAUSE";
-      if (!paused || commands.filter(({ state }) => state === "CLAIMED").length !== inFlight) throw unknown();
+      const waiting = connector.waiting?.();
+      if (waiting === "RECEIPT") return { result: "UNAVAILABLE", changed: false, backlog: inFlight };
+      if (!paused || waiting !== "DISPATCH") throw unknown();
       return failed("FAILED");
     }
     // A refused command is still queued: it is a failed sample, never a change.

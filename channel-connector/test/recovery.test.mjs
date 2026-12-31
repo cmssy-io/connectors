@@ -153,6 +153,27 @@ test("a command deadline lost during the final poll leaves an outstanding claim 
     "A claim with no confirmed outcome was reported as a successful change");
 });
 
+test("a second pause while resuming an unsent claim keeps it parked", async () => {
+  const { world, life } = await running();
+  world.at("cmssy.command:after", () => world.request("PAUSE"));
+  await life.turn();
+  await life.turn();
+  world.request("RESUME", ["LISTINGS"]);
+  const transport = world.execute;
+  world.execute = async (...args) => {
+    const response = await transport(...args);
+    if (response.integration.reportRuntime) {
+      world.execute = transport;
+      world.request("PAUSE");
+    }
+    return response;
+  };
+  await life.turn();
+  await life.turn();
+  assert.deepEqual([world.writes, world.local(), world.operator().unknown, world.operator().status],
+    [0, ["CLAIMED"], false, "PAUSED"]);
+});
+
 test("an explicit pause before dispatch leaves a resumable claim", async () => {
   const { world, life } = await running();
   world.at("cmssy.command:after", () => world.request("PAUSE"));

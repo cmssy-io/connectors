@@ -131,6 +131,7 @@ export function createManagedConnector(options) {
       engine({ cmssy, marketplace, faults, config, clock, journal: guard.journal }, guard).sync(settings)),
     // A preclaim refusal is an operator hint in the scan, with no pending effect.
     unresolved: () => needing(run.commands().filter(({ state }) => state !== "REFUSED")),
+    waiting: () => waitingFor(run.commands()),
     inFlight: () => run.commands().filter(({ state }) => !SETTLED.includes(state)).length,
     pending: () => run(async ({ readPending }) => {
       await readPending();
@@ -142,6 +143,13 @@ export function createManagedConnector(options) {
 }
 
 const SETTLED = ["DONE", "UNKNOWN", "REFUSED"];
+function waitingFor(entries) {
+  const active = entries.filter(({ state }) => !SETTLED.includes(state));
+  if (!active.length) return null;
+  if (active.every(({ state }) => state === "CLAIMED")) return "DISPATCH";
+  if (active.every(({ state, retryAt }) => state === "APPLYING" && Number.isSafeInteger(retryAt))) return "RECEIPT";
+  return null;
+}
 const needing = (entries) => entries.filter((entry) => entry.state === "UNKNOWN" || entry.needsOperator)
   .map((entry) => entry.command.commandId);
 // Everything not finished: waiting for the operator or still in flight.
@@ -204,18 +212,13 @@ function engine({
   async function reconcileClaim(key, entry) {
     const { command } = entry;
     if (guard) await guard.authorize(entry);
-    let seen;
-    try {
-      seen = await listings.command({ accountId, commandId: command.commandId });
-    } catch (error) {
-      if (isOutcomeUnknown(error)) throw error;
-      return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
-    }
-    if (matchesDecision(entry, seen)) {
-      if (seen.status === "PENDING") return notClaimed(key, command);
-      if (seen.status === "REJECTED")
-        return record(key, { state: "DONE", command, outcome: "REJECTED", reason: seen.error?.code });
-    }
+    // Do not discard CLAIMING on an inconclusive read. Only this state can
+    // reconcile a command that never acquired its first lease.
+    const seen = await listings.command({ accountId, commandId: command.commandId });
+    if (!matchesDecision(entry, seen)) throw new Error("Unconfirmed claim identity");
+    if (seen.status === "PENDING") return notClaimed(key, command);
+    if (seen.status === "REJECTED")
+      return record(key, { state: "DONE", command, outcome: "REJECTED", reason: seen.error?.code });
     return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
   }
 
@@ -884,5 +887,6 @@ function engine({
 
   const inFlight = () => commandEntries().filter(([, entry]) => !SETTLED.includes(entry.state)).length;
   const pending = () => open(commandEntries().map(([, entry]) => entry));
-  return { doctor, verifyAccount, sync, observeStock, importOffers, importSale, refreshDecision, unresolved: needsOperator, inFlight, pending };
+  const waiting = () => waitingFor(commandEntries().map(([, entry]) => entry));
+  return { doctor, verifyAccount, sync, observeStock, importOffers, importSale, refreshDecision, unresolved: needsOperator, inFlight, pending, waiting };
 }
