@@ -94,9 +94,9 @@ function validReport(report, view, uncertain) {
 
 // A stopped boot never reclaims its own session.
 export function createRuntimeWorker({
-  execute, fingerprint, workerId = randomUUID(), now = () => performance.now(), leaseMs = 60_000,
+  execute, fingerprint, workerId = randomUUID(), now = () => performance.now(), leaseMs = 60_000, meterUsage = false,
 }) {
-  if (typeof execute !== "function" || typeof now !== "function" || typeof fingerprint !== "string" ||
+  if (typeof meterUsage !== "boolean" || typeof execute !== "function" || typeof now !== "function" || typeof fingerprint !== "string" ||
     !HASH.test(fingerprint) || !uuid(workerId) ||
     !Number.isSafeInteger(leaseMs) || leaseMs < 1 || leaseMs > LEASE_MS) throw fail("INVALID_CONFIG");
   let view = null;
@@ -190,7 +190,7 @@ export function createRuntimeWorker({
     return accept(await call("pollRuntime", { input: session() }), view.generation, startedAt);
   }
 
-  async function report(raw) {
+  async function report(raw, usage) {
     requireLive();
     let row;
     try {
@@ -204,6 +204,7 @@ export function createRuntimeWorker({
     if (observed === "UNKNOWN") uncertain = true;
     const startedAt = now();
     const input = { ...session(), version: view.version, observed, inFlight, ack, streams };
+    if (usage?.length) input.usage = usage;
     const next = accept(await call("reportRuntime", { input }), view.generation, startedAt, row);
     outstanding = inFlight;
     return next;
@@ -219,33 +220,49 @@ export function createRuntimeWorker({
       return report({ observed: "PAUSED", inFlight: 0, ack: start.command?.action === "PAUSE", streams: [] });
 
     const streams = [];
+    const usage = [];
     for (const stream of start.enabled) {
       // Persist intent before dispatch so a crash leaves a durable quarantine fence.
       await heartbeat("RUNNING", 1);
       requireLive();
       if (uncertain) return heartbeat("UNKNOWN", outstanding);
       let result;
+      const operationId = meterUsage ? randomUUID() : null;
+      const started = meterUsage ? now() : 0;
       try {
-        result = await bounded(() => check(stream));
+        try {
+          result = await bounded(() => check(stream));
+        } finally {
+          if (operationId) {
+            const workerMs = Math.round(now() - started);
+            if (counter(workerMs)) usage.push({ operationId, attempt: 1, stream, workerMs });
+          }
+        }
       } catch {
         uncertain = true;
         if (stopped) throw fail(stopped);
-        return report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams });
+        return report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams }, usage);
       }
       requireLive();
       const sample = sampleOf(stream, result);
       if (!sample) {
         uncertain = true;
-        await report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams });
+        await report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams }, usage);
         throw fail("INVALID_REPORT");
       }
       streams.push(sample);
       await poll();
       requireLive();
       if (uncertain) return heartbeat("UNKNOWN", outstanding);
-      if (view.version !== start.version) return heartbeat(view.desired);
+      if (view.version !== start.version) {
+        // A new sync requires its own pass. Only its predecessor's costs
+        // travel here. PAUSE may already have removed the stream grants.
+        if (view.command?.action === "SYNC_NOW" && usage.length)
+          return report({ observed: "RUNNING", inFlight: 0, ack: false, streams: [] }, usage);
+        return heartbeat(view.desired);
+      }
     }
-    return report({ observed: "RUNNING", inFlight: 0, ack: start.command !== null, streams });
+    return report({ observed: "RUNNING", inFlight: 0, ack: start.command !== null, streams }, usage);
   }
 
   return {

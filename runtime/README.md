@@ -149,3 +149,24 @@ npm run demo  # a session against the in-memory model
 Nothing here opens a socket or reads a credential. `fake-cmssy.mjs` models the contract for tests and the demo; it is not the Cmssy implementation, and its error codes are not part of the contract.
 
 Use `runtimeConformance` from `conformance.mjs` with the same test adapter shape as `runtime.test.mjs`.
+
+### Optional usage samples
+
+Set `meterUsage: true` on `createRuntimeWorker` only after the control plane accepts
+`reportRuntime.input.usage`. Older versions reject unknown fields. Default is off.
+Each invocation of a stream check by `runOnce` is one logical operation. The
+worker sends a random UUID, attempt 1, stream and elapsed worker milliseconds
+on its normal or uncertain report. Heartbeats carry no cost. A crash, transport
+loss or an intervening change of desired state can prevent delivery. This is
+observational telemetry and does not change subscription limits or charges.
+
+An adapter reporting individual attempts directly to the control plane can send
+up to 64 samples in a report. Use a fresh opaque UUID per operation, reuse it
+for retries, increment `attempt` only for actual work, and resend the same pair on
+redelivery. Keep one stream per UUID. Use only enabled streams. Include only
+measured counters (`workerMs`, `cpuMs`, `dbReads`, `dbWrites`, `bytes`,
+`manualSeconds`). Never include external IDs, credentials or customer information.
+Use one level of measurement for the same work. Attempts are deduplicated for
+seven days. Counters stay with the organization and billing cycle at acceptance
+and expire 400 days after the last update. A transfer or new cycle does not
+recount a known operation. Self-hosted measurements are self-reported.
