@@ -9,6 +9,7 @@ Durable progress for a connector, per `CONTRACT.md` v1: intents and receipts, ma
 - [SQLite and offline CLI](CLI.md) require Node 22.13+ and a private local directory. Import the adapter from `cmssy-connector-progress/sqlite`.
 - [Legacy sources](LEGACY.md) include channel journals and Allegro Sandbox stores.
 - [Recovery rehearsal](REHEARSAL.md) uses disposable local workers and a synthetic receiver.
+- [Cutover rehearsal and runbook](CUTOVER.md) covers an offline Mac to cloud move and rollback.
 
 - [Leases](#leases-guarded-mode) are optional: without them every call below behaves as before.
 

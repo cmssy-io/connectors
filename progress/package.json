@@ -19,6 +19,7 @@
     "mutants": "node scripts/mutants.mjs",
     "mutants:local": "node --test scripts/recovery-mutants.mjs",
     "rehearsal": "node scripts/rehearsal.mjs",
+    "mutants:cutover": "node --experimental-sqlite --test --test-concurrency=1 scripts/cutover-mutants.mjs",
     "test:local": "node --test --test-concurrency=1 legacy.test.mjs test/cli.test.mjs test/sqlite*.test.mjs"
   },
   "dependencies": {
