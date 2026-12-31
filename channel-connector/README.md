@@ -25,6 +25,8 @@ See [Conformance](./conformance/README.md) to test another marketplace adapter.
 
 [Stock source rehearsal](./STOCK-PILOT.md) ([po polsku](./STOCK-PILOT.pl.md)) compares independent counts with marketplace quantities. Run `npm run stock:pilot` offline to replay sales and physical returns after an outage.
 
+[Manifest, doctor and lifecycle](./LIFECYCLE.md) ([po polsku](./LIFECYCLE.pl.md)) is the clean-clone walkthrough: `npm run doctor -- --offline` and `npm run lifecycle` need no key. A key-only connector needs no change.
+
 ## Connect a workspace
 
 The hosted `listing` API is available across workspaces. Each integration needs explicit permissions. If the `listing` field is absent, the API is incompatible. A present field does not imply access. Use a separate empty test workspace. Create a new sales account for `demo-market` / `seller-1` and grant the same integration sales import and listing access. Sync replaces its declaration and full category catalog. Keep real accounts separate.
@@ -62,7 +64,7 @@ npm run sync -- import "$SESSION_JSON" PASS
 npm run sync -- sale SALE_ID
 ```
 
-`doctor` never writes. It needs the account assigned to the integration for sales and for listings, and the scopes on both the connection and the key. It reports `PASS`, `WARN`, `FAIL` or `UNVERIFIED` per check. `listings:import` and `catalog:content` stay `UNVERIFIED`: the example does not probe content without an approved listing or start an import.
+`doctor` never writes. It needs the account assigned to the integration for sales and for listings, and the scopes on both the connection and the key. It reports `PASS`, `WARN`, `FAIL` or `UNVERIFIED` per check, and `CLAIM` or `NO_GUARANTEE` for the [withdrawal guarantee](./LIFECYCLE.md#doctor). `listings:import` and `catalog:content` stay `UNVERIFIED`: the example does not probe content without an approved listing or start an import.
 
 `sync` announces capabilities when they differ, reports categories and requested schemas, then claims at most 20 open commands. Offer import, sale import and a stock reading are explicit actions and never run in the scan.
 

@@ -21,7 +21,7 @@ export async function run(env, { readOnly = false }, work) {
     const marketplace = openMarketplace({ dir, scope: config.scope, readOnly });
     const connector = createConnector({ cmssy, marketplace, journal, config });
     if (!readOnly) await connector.verifyAccount();
-    return await work(connector);
+    return await work(connector, cmssy);
   } catch (error) {
     console.error(describeError(error, [env.CMSSY_TOKEN]));
     process.exitCode = 1;

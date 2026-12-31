@@ -136,7 +136,8 @@ kontraktów 1, 2 i 3. Powtórzenie `sync` od razu bez zmian nie powinno skutkowa
 
 ### Diagnostyka
 
-`doctor` zgłasza `PASS`, `WARN`, `FAIL` albo `UNVERIFIED`. Przy `FAIL` kończy się błędem.
+`doctor` zgłasza `PASS`, `WARN`, `FAIL` albo `UNVERIFIED`, a dla
+[gwarancji wycofania](./LIFECYCLE.pl.md#doctor) `CLAIM` albo `NO_GUARANTEE`. Przy `FAIL` kończy się błędem.
 `listings:import` i `catalog:content` pozostają `UNVERIFIED`. Pierwszy zakres sprawdzisz przez
 wysłanie strony importu, drugi przez zapytanie `listing.content` dla oferty z zatwierdzonym
 mapowaniem lub przejęcie `PUBLISH` albo `UPDATE_CONTENT`.
@@ -161,7 +162,7 @@ mapowaniem lub przejęcie `PUBLISH` albo `UPDATE_CONTENT`.
 
 ## Zakresy
 
-Zakres musi być na połączeniu **i** na kluczu. Klucz może wybrać tylko pola wymienione tutaj.
+Dla wywołań API nadaj zakres operacji połączeniu i kluczowi. Przy wysyłaniu sygnałów Cmssy sprawdza zakresy połączenia docelowego. Klucz może wybrać tylko pola wymienione tutaj.
 Wszystko inne jest odrzucane, także wtedy, gdy ten sam typ jest czytelny dla operatora.
 
 | Operacja | Minimalny zakres | Pola, które klucz może wybrać |
@@ -182,8 +183,7 @@ Wszystko inne jest odrzucane, także wtedy, gdy ten sam typ jest czytelny dla op
 | Sygnał `listing.changed` | `events:read` i `listings:read` | Sekcja 9 |
 
 Samo `listings:commands` nie pozwala odczytać możliwości. Dodaj `listings:read` albo `listings:schema`.
-Do wszystkiego, co robi przykład, nadaj `listings:schema`, `listings:commands`, `catalog:content`,
-`listings:import`, `listings:sync` i `sales:import`.
+Do demonstracji importu i publikacji nadaj `listings:schema`, `listings:commands`, `catalog:content`, `listings:import` i `sales:import`. Do importu dodaj połączeniu `listings:sync`. Opcjonalne sterowanie procesem opisuje [cykl życia konektora](LIFECYCLE.pl.md).
 
 Osoba nadająca zakres musi mieć poniższe uprawnienia. Zakresy ofert nie dodają niczego do tego, co
 klucz może zrobić w pozostałej części API:
@@ -195,6 +195,8 @@ klucz może zrobić w pozostałej części API:
 | `listings:commands` | `models:view`, `models:edit`, `models:publish` |
 | `catalog:content` | `models:view`, `media:view` |
 | `sales:import` | `orders:view`, `orders:manage` |
+| `events:read` | `webhooks:view` |
+| `connector:runtime` | `integrations:manage` |
 
 **Tylko operator:** `listing.commandsEnabled`, `salesImport.createAccount`, `assignAccount`, `assignListingIntegration`,
 `listing.approveContentMapping`, `requestSchema`, `ensureDraft`, `saveDraft`, `validate`,

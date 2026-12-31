@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { createFakeCmssy as createRuntimeModel } from "../../runtime/fake-cmssy.mjs";
+import { createRuntimeWorker } from "../../runtime/index.mjs";
 import { openSqliteProgressStore } from "../../progress/src/sqlite.mjs";
+import { createLifecycle } from "../src/lifecycle.mjs";
 import { createConnector, createManagedConnector, MarketplaceError } from "../src/index.mjs";
 import { ACCOUNT, createWorld, MUG, PLN, WORKSPACE } from "./world.mjs";
 
@@ -93,7 +97,144 @@ test("durable intent precedes dispatch, resolution follows the matching report",
   for (const check of calls.checks)
     assert.deepEqual(check, { operation: "PUBLISH", fingerprint: "a".repeat(64) });
   assert.doesNotMatch(JSON.stringify(partition), /leaseToken|Blue mug|ci_/);
-  assert.deepEqual(Object.keys(worker), ["sync"], "Unfenced imports or schema writes must not be reachable");
+  assert.deepEqual(Object.keys(worker), ["sync", "unresolved", "inFlight", "pending", "refreshDecision", "fingerprint"],
+    "Unfenced imports or schema writes must not be reachable");
+  assert.equal(await worker.refreshDecision("any"), "UNKNOWN", "A managed commitment is released by the operator's restore, never by a readback");
+});
+
+async function resumeManaged({ start, managed }) {
+  const model = createRuntimeModel({ hostingMode: "MANAGED", authorized: ["LISTINGS"], now: () => 0 });
+  const connector = start({ managed: { ...managed, installation: { ...installation, fingerprint: model.fingerprint } } });
+  const life = createLifecycle({ connector, execute: model.execute, fingerprint: model.fingerprint, now: () => 0 });
+  await life.claim();
+  model.operator.request({
+    fingerprint: model.fingerprint, expectedVersion: model.operator.runtime().version,
+    requestId: randomUUID(), action: "RESUME", streams: ["LISTINGS"],
+  });
+  return { connector, life, model };
+}
+
+test("a managed connector carries the lifecycle without quarantining itself", async (t) => {
+  const { queue, start, world, managed } = await setup(t);
+  const { commandId } = queue();
+  await world.ready();
+  const { life, model } = await resumeManaged({ start, managed });
+  await life.turn();
+  assert.equal(world.operator.command(commandId).status, "SUCCEEDED");
+  assert.deepEqual([life.status().unknown, life.status().unresolved, model.operator.runtime().status], [false, 0, "RUNNING"],
+    "The managed connector lacked unresolved() or inFlight(), so the lifecycle quarantined every turn.");
+});
+
+test("managed preclaim stock denial fails a sample without quarantining the next turn", async (t) => {
+  const { queue, start, managed, policy, world, calls } = await setup(t);
+  const { commandId } = queue();
+  const { connector, life, model } = await resumeManaged({ start, managed });
+  policy.stock = false;
+  await life.turn();
+  const view = model.operator.runtime();
+  assert.deepEqual([view.unknown, view.streams[0].failure, life.status().unresolved, await connector.pending(),
+    world.operator.command(commandId).status, calls.sends.length], [false, "AUTH_FAILED", 0, [], "PENDING", 0],
+  "Stock authority was denied before claiming, so there is no uncertain effect to quarantine");
+  policy.stock = true;
+  await life.turn();
+  assert.deepEqual([world.operator.command(commandId).status, calls.sends.length], ["SUCCEEDED", 1],
+    "A refused preclaim prevented a new authorized attempt");
+});
+
+test("another installation fingerprint cannot claim a managed runtime", async (t) => {
+  const { start } = await setup(t);
+  const model = createRuntimeModel({ hostingMode: "MANAGED", now: () => 0 });
+  assert.throws(() => createLifecycle({
+    connector: start(), execute: model.execute, fingerprint: model.fingerprint,
+  }), { code: "FINGERPRINT_MISMATCH" });
+  assert.deepEqual(model.calls, [], "A mismatched installation contacted the runtime");
+});
+
+async function recoverySession() {
+  let ms = 0;
+  const now = () => ms;
+  const model = createRuntimeModel({ hostingMode: "MANAGED", authorized: ["LISTINGS"], now });
+  const session = { execute: model.execute, fingerprint: model.fingerprint, now };
+  const lost = createRuntimeWorker(session);
+  await lost.claim();
+  await lost.report({ observed: "UNKNOWN", inFlight: 1, ack: false, streams: [] });
+  ms += 90_001;
+  model.operator.request({
+    fingerprint: model.fingerprint, expectedVersion: model.operator.runtime().version,
+    requestId: randomUUID(), action: "RECOVER",
+  });
+  return { model, session };
+}
+
+test("a fresh managed RECOVER checks durable pending receipts under the seller lease", async (t) => {
+  const { queue, start, open, world, calls, head, managed } = await setup(t);
+  const { model, session } = await recoverySession();
+  const bound = { ...managed, installation: { ...installation, fingerprint: model.fingerprint } };
+  const { commandId } = queue();
+  world.failOnce("cmssy.reportCommand:after");
+  await assert.rejects(start({ managed: bound }).sync(), /connection reset/);
+  assert.equal(world.operator.command(commandId).status, "SUCCEEDED");
+  const other = await open();
+  const reads = [];
+  const observed = { ...other, scope(scope, fence) {
+    const part = other.scope(scope, fence);
+    return { ...part, async pending() {
+      await other.unresolved(fence);
+      reads.push(fence.owner);
+      return part.pending();
+    } };
+  } };
+  const connector = start({ managed: { ...bound, store: observed, owner: "worker-b" } });
+  const life = createLifecycle({ connector, ...session });
+  await life.claim();
+  const before = [...world.cmssy.calls];
+  await life.turn();
+  const view = model.operator.runtime();
+  assert.deepEqual([view.command?.action, view.inFlight, life.status().unresolved, reads],
+    ["RECOVER", 1, 1, ["worker-b"]], "An empty boot cache hid a durable intent");
+  assert.deepEqual([world.cmssy.calls, calls.sends.length, (await head()).receipts[0].status],
+    [before, 1, "PENDING"], "A terminal Cmssy report cannot resolve a managed commitment");
+});
+
+test("RECOVER with a foreign seller intent withholds acknowledgement and hides its identity", async (t) => {
+  const { queue, start, world, managed } = await setup(t);
+  const { commandId } = queue();
+  world.failOnce("marketplace.apply:before");
+  await start().sync();
+  const { model, session } = await recoverySession();
+  const next = { ...config, workspaceId: "e".repeat(24), integrationId: "d".repeat(24) };
+  const connector = start({ config: next, managed: {
+    ...managed, installation: { ...installation, ...next, fingerprint: model.fingerprint },
+  } });
+  const life = createLifecycle({ connector, ...session });
+  await life.claim();
+  await life.turn();
+  assert.equal(model.operator.runtime().command?.action, "RECOVER", "An unrelated tenant acknowledged a shared seller's pending write");
+  assert.deepEqual(connector.unresolved(), []);
+  assert.doesNotMatch(JSON.stringify([model.calls, life.status()]), new RegExp(commandId), "A foreign command escaped its scope");
+});
+
+test("managed RECOVER requires a successful leased read even with no local commands", async (t) => {
+  const { start, managed, store } = await setup(t);
+  const { model, session } = await recoverySession();
+  let failed = true;
+  const interrupted = { ...store, scope(...args) {
+    const part = store.scope(...args);
+    return { ...part, async pending() {
+      if (failed) throw new Error("storage offline");
+      return part.pending();
+    } };
+  } };
+  const connector = start({ managed: {
+    ...managed, store: interrupted, installation: { ...installation, fingerprint: model.fingerprint },
+  } });
+  const life = createLifecycle({ connector, ...session });
+  await life.claim();
+  await life.turn();
+  assert.equal(model.operator.runtime().command?.action, "RECOVER", "An unreadable partition appeared empty");
+  failed = false;
+  await life.turn();
+  assert.deepEqual([model.operator.runtime().command, life.status().unknown], [null, true]);
 });
 
 test("old engine, store, SDK, journal and unrelated installations fail closed", async (t) => {
@@ -390,6 +531,45 @@ test("operator block between durable begin and dispatch stops the request", asyn
   await assert.rejects(worker.sync(), { code: "DISPATCH_BLOCKED" });
   const p = await head();
   assert.deepEqual([calls.sends.length, p.pending, p.mode, p.cursor], [0, 1, "BLOCKED", null]);
+});
+
+test("a slow final poll cannot outlive a managed renewal", async (t) => {
+  const { queue, start, calls, world, head } = await setup(t);
+  queue();
+  let applying = false;
+  const worker = start({
+    async faults(point) {
+      if (point === "connector.applying") applying = true;
+    },
+  });
+  await worker.sync({ live: async () => {
+    if (applying) for (let n = 0; n < 61; n++) world.clock();
+    return true;
+  } });
+  assert.equal(applying, true);
+  assert.equal(calls.sends.length, 0, "Expired progress lease still dispatched.");
+  assert.equal((await head()).pending, 1, "The durable intent must remain available for recovery.");
+});
+
+test("a PAUSE after the durable intent and the last authorization still stops the send", async (t) => {
+  const { queue, start, calls, world } = await setup(t);
+  queue();
+  let applying = false;
+  let paused = false;
+  const read = world.cmssy.listings.command;
+  world.cmssy.listings.command = async (...args) => {
+    const seen = await read(...args);
+    if (applying) paused = true;
+    return seen;
+  };
+  const worker = start({
+    async faults(point) {
+      if (point === "connector.applying") applying = true;
+    },
+  });
+  await worker.sync({ live: async () => !paused, stopOnUnknown: true });
+  assert.equal(calls.sends.length, 0, "The gate was not asked directly before the send.");
+  assert.equal(worker.unresolved().length, 0, "Nothing was sent: the claim is not a known effect yet.");
 });
 
 test("per-command stock denial cannot strand the seller in CLAIMING", async (t) => {

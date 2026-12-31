@@ -23,6 +23,7 @@ const uuid = (id) => typeof id === "string" && (UUID.test(id) ||
 const INT_MAX = 2_147_483_647;
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const counter = (value) => count(value) && value <= INT_MAX;
+export const claimableGeneration = (value) => counter(value) && value < INT_MAX;
 const exact = (value, keys) =>
   value !== null && typeof value === "object" && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
@@ -238,7 +239,13 @@ export function createRuntimeWorker({
       const started = meterUsage ? now() : 0;
       try {
         try {
-          result = await bounded(() => check(stream));
+          // gate() lets a long check re-read the session before each irreversible step.
+          const gate = async () => {
+            requireLive();
+            const current = await poll();
+            return current.desired === "RUNNING" && !uncertain && current.enabled.includes(stream);
+          };
+          result = await bounded(() => check(stream, gate));
         } finally {
           if (operationId) {
             const workerMs = Math.round(now() - started);
@@ -283,7 +290,7 @@ export function createRuntimeWorker({
       if (view) throw fail("ALREADY_CLAIMED");
       renewedAt = now();
       const expectedGeneration = await call("runtimeGeneration", { fingerprint });
-      if (!counter(expectedGeneration) || expectedGeneration === INT_MAX) throw stop("RESPONSE_MISMATCH");
+      if (!claimableGeneration(expectedGeneration)) throw stop("RESPONSE_MISMATCH");
       const startedAt = now();
       const next = await call("claimRuntime", { input: { fingerprint, workerId, expectedGeneration } });
       return accept(next, expectedGeneration + 1, startedAt);

@@ -13,7 +13,7 @@ const MAX_PAGES = 10;
 const CATEGORY_PAGE = 100;
 const MAX_OFFERS = 20_000;
 const KIND = "SIMPLE";
-const VERSIONS = {
+export const VERSIONS = {
   PUBLISH: [CONTRACT, PRICE_CONTRACT],
   UPDATE_CONTENT: [CONTRACT],
   UPDATE_PRICE: [PRICE_CONTRACT],
@@ -105,6 +105,12 @@ export function plan(command, payload, namespace) {
 // sharing this journal. File journals already exclude a second process.
 const syncs = new WeakMap();
 
+function serialJournal(journal, work) {
+  const run = (syncs.get(journal) ?? Promise.resolve()).then(work);
+  syncs.set(journal, run.then(() => {}, () => {}));
+  return run;
+}
+
 export class SaleChangedError extends Error {}
 
 export function createConnector(options) {
@@ -119,11 +125,28 @@ export function createManagedConnector(options) {
   const config = { ...options.config };
   const clock = options.clock ?? (() => new Date());
   const run = managedRunner({ ...options, config, clock });
-  return {
+  // A managed commitment is released by the operator's durable restore, never here.
+  return Object.freeze({
     sync: (settings) => run((guard) =>
       engine({ cmssy, marketplace, faults, config, clock, journal: guard.journal }, guard).sync(settings)),
-  };
+    // A preclaim refusal is an operator hint in the scan, with no pending effect.
+    unresolved: () => needing(run.commands().filter(({ state }) => state !== "REFUSED")),
+    inFlight: () => run.commands().filter(({ state }) => !SETTLED.includes(state)).length,
+    pending: () => run(async ({ readPending }) => {
+      await readPending();
+      return open(run.commands());
+    }),
+    refreshDecision: async () => "UNKNOWN",
+    fingerprint: run.fingerprint,
+  });
 }
+
+const SETTLED = ["DONE", "UNKNOWN", "REFUSED"];
+const needing = (entries) => entries.filter((entry) => entry.state === "UNKNOWN" || entry.needsOperator)
+  .map((entry) => entry.command.commandId);
+// Everything not finished: waiting for the operator or still in flight.
+const open = (entries) => entries.filter((entry) => !["DONE", "REFUSED"].includes(entry.state))
+  .map((entry) => entry.command.commandId);
 
 function engine({
   cmssy,
@@ -237,18 +260,25 @@ function engine({
   // Reserve time to persist the receipt and report back on the same lease.
   const budgetFor = (entry) => ({ deadlineMs: Date.parse(entry.leaseUntil) - LEASE_MARGIN_MS });
 
-  async function refreshDecision(commandId) {
-    const key = commandKey(commandId);
-    const previous = journal.get(key);
-    if (previous?.state !== "UNKNOWN") throw new Error("No unresolved command");
-    const remote = await listings.command({ accountId, commandId });
-    const fields = ["commandId", "listingId", "operation", "contractVersion", "assignmentRevision", "listingRevision"];
-    if (remote?.accountId !== accountId ||
-        fields.some((field) => remote[field] !== previous.command[field]))
-      throw new Error("Operator decision belongs to a different command");
-    if (!["SUCCEEDED", "REJECTED"].includes(remote.status)) return "UNKNOWN";
-    await record(key, { state: "DONE", command: previous.command, outcome: remote.status });
-    return remote.status;
+  function refreshDecision(commandId, current = () => true) {
+    return serialJournal(journal, async () => {
+      if (!current()) return "UNKNOWN";
+      const key = commandKey(commandId);
+      const previous = journal.get(key);
+      if (!["CLAIMING", "CLAIMED", "APPLYING", "APPLIED", "REPORTING", "UNKNOWN"].includes(previous?.state))
+        throw new Error("No unresolved command");
+      const remote = await listings.command({ accountId, commandId });
+      const { command } = previous;
+      const fields = ["commandId", "listingId", "operation", "contractVersion", "assignmentRevision", "listingRevision"];
+      if (remote?.accountId !== accountId || command.commandId !== commandId ||
+          fields.some((field) => command[field] == null || remote[field] !== command[field]) ||
+          !Number.isSafeInteger(command.attempt) || remote.attempt !== command.attempt + 1 ||
+          (previous.leaseUntil != null && remote.leaseUntil !== previous.leaseUntil))
+        throw new Error("Operator decision belongs to a different command");
+      if (!["SUCCEEDED", "REJECTED"].includes(remote.status) || !current()) return "UNKNOWN";
+      await record(key, { state: "DONE", command, outcome: remote.status });
+      return remote.status;
+    });
   }
 
   // Only a confirmed asynchronous receipt can postpone a decision. A
@@ -273,10 +303,12 @@ function engine({
     return reporting(key, entry, { outcome: "UNKNOWN" }, "WRITE_OUTCOME_UNKNOWN");
   }
 
-  async function apply(key, entry) {
+  async function apply(key, entry, live) {
     const { command, payload } = entry;
     if (!(Date.parse(entry.leaseUntil) - clock().getTime() >= LEASE_MARGIN_MS))
       return record(key, { state: "UNKNOWN", command, reason: "LEASE_EXPIRED", applied: false });
+    // The session may have paused or lapsed since the claim. Leave the claim for a later turn.
+    if (live && !(await live())) return entry;
     if (!payload)
       return reporting(key, entry, { outcome: "REJECTED", errorCode: "UNSUPPORTED" });
     const planned = plan(command, payload, identity.namespace);
@@ -302,6 +334,17 @@ function engine({
         return record(key, { state: "UNKNOWN", command, reason: "LEASE_LOST", applied: false });
     }
     if (guard) budget.deadlineMs = (await guard.authorize(applying, budget.deadlineMs)).deadlineMs;
+    // The last look, after the fsync and every read, directly before the write. A PAUSE or a
+    // lapsed lease during those awaits must not reach the marketplace. Nothing was sent, so a
+    // self-hosted claim goes back to CLAIMED. A durable managed intent stays for readback.
+    let go;
+    try {
+      go = !live || (await live());
+    } catch (error) {
+      if (!guard) await record(key, entry);
+      throw error;
+    }
+    if (!go || !(clock().getTime() < budget.deadlineMs)) return guard ? applying : record(key, entry);
     let result;
     try {
       result = await marketplace.apply(key, planned.action, budget);
@@ -383,11 +426,11 @@ function engine({
       : record(key, { state: "DONE", command, outcome: report.outcome, ...(reason && { reason }) });
   }
 
-  async function advance(key, item) {
+  async function advance(key, item, live) {
     let entry = journal.get(key);
     if (!entry || entry.state === "REFUSED") entry = await claim(key, item);
     else if (entry.state === "CLAIMING") entry = await reconcileClaim(key, entry);
-    if (entry.state === "CLAIMED") entry = await apply(key, entry);
+    if (entry.state === "CLAIMED") entry = await apply(key, entry, live);
     else if (entry.state === "APPLYING") entry = await reconcileWrite(key, entry);
     if (entry.state === "APPLIED") entry = await readback(key, entry);
     if (entry.state === "REPORTING") entry = await send(key, entry);
@@ -403,11 +446,11 @@ function engine({
     return entry;
   }
 
-  async function settle(item) {
+  async function settle(item, live) {
     const key = commandKey(item.commandId);
     let entry;
     try {
-      entry = await advance(key, item);
+      entry = await advance(key, item, live);
     } catch (error) {
       const current = journal.get(key);
       if (!guard || error.code !== "COMMAND_LEASE_LOST" || !current?.command) throw error;
@@ -425,11 +468,12 @@ function engine({
     };
   }
 
-  async function announce(summary) {
+  async function announce(summary, live) {
     const current = await listings.effectiveCapabilities({ accountId });
     if (current.contractVersion !== CONTRACT)
       throw new Error("Cmssy speaks listing contract " + current.contractVersion);
     if (declared(current)) return current;
+    if (live && !(await live())) return null;
     summary.announced = true;
     return listings.announceCapabilities({
       accountId,
@@ -439,7 +483,7 @@ function engine({
     });
   }
 
-  async function reportCategories(assignmentRevision, generation, summary) {
+  async function reportCategories(assignmentRevision, generation, summary, live) {
     const items = await marketplace.categories();
     const fingerprint = digest(items);
     const key = keyOf("categories");
@@ -461,8 +505,9 @@ function engine({
     });
     const pages = chunk(items, CATEGORY_PAGE);
     let receipt;
-    try {
-      for (const [page, rows] of pages.entries())
+    for (const [page, rows] of pages.entries()) {
+      if (live && !(await live())) return false;
+      try {
         receipt = await listings.reportCategories({
           accountId,
           assignmentRevision,
@@ -477,24 +522,26 @@ function engine({
             removedIds: [],
           },
         });
-    } catch (error) {
-      if (!isOutcomeUnknown(error))
-        await record(key, { ...entry, state: "REFUSED", reason: error.code });
-      throw error;
+      } catch (error) {
+        if (!isOutcomeUnknown(error))
+          await record(key, { ...entry, state: "REFUSED", reason: error.code });
+        throw error;
+      }
     }
     await record(key, { ...entry, state: "DONE", generation: receipt.generation });
     summary.categories = true;
   }
 
-  async function reportSchemas(capabilities, summary) {
+  async function reportSchemas(capabilities, summary, live) {
     const { assignmentRevision } = capabilities;
     let first = true;
     for await (const page of walk("schemaRequests", PAGE)) {
-      if (first) await reportCategories(assignmentRevision, page.generation, summary);
+      if (first && (await reportCategories(assignmentRevision, page.generation, summary, live)) === false) return false;
       first = false;
       for (const request of page.items) {
         const found = await marketplace.schema(request.categoryId);
         if (found?.version !== request.version) continue;
+        if (live && !(await live())) return false;
         const result = await listings.reportSchema({
             accountId,
             assignmentRevision,
@@ -513,16 +560,15 @@ function engine({
   const commandEntries = () =>
     journal.entries().filter(([key]) => key.startsWith(keyOf("command", "")));
 
-  const needsOperator = () => commandEntries().filter(([, entry]) => entry.state === "UNKNOWN" || entry.needsOperator)
-    .map(([, entry]) => entry.command.commandId);
+  const needsOperator = () => needing(commandEntries().map(([, entry]) => entry));
 
   function sync(options) {
-    const run = (syncs.get(journal) ?? Promise.resolve()).then(() => scanCommands(options));
-    syncs.set(journal, run.then(() => {}, () => {}));
-    return run;
+    return serialJournal(journal, () => scanCommands(options));
   }
 
-  async function scanCommands({ maxCommands = 20 } = {}) {
+  // live() says whether the session may still dispatch and throws once it is lost.
+  // stopOnUnknown ends the scan at the first command whose outcome is unknown.
+  async function scanCommands({ maxCommands = 20, live, stopOnUnknown = false } = {}) {
     const summary = {
       announced: false,
       categories: false,
@@ -530,12 +576,28 @@ function engine({
       commands: [],
       needsOperator: [],
     };
+    let halted = false;
+    const take = async (item) => {
+      if (live && !(await live())) return (halted = true), false;
+      const settled = await settle(item, live);
+      summary.commands.push(settled);
+      if (stopOnUnknown && settled.state === "UNKNOWN") halted = true;
+      return !halted;
+    };
     for (const [, entry] of commandEntries())
-      if (!["DONE", "UNKNOWN", "REFUSED"].includes(entry.state) &&
-          !(entry.state === "APPLYING" && canWait(entry, entry.retryAt)))
-        summary.commands.push(await settle(entry.command));
-    if (!guard) await reportSchemas(await announce(summary), summary);
-    else if (await guard.blocked()) {
+      if (!SETTLED.includes(entry.state) &&
+          !(entry.state === "APPLYING" && canWait(entry, entry.retryAt)) && !(await take(entry.command))) break;
+    if (halted) {
+      summary.needsOperator = needsOperator();
+      return summary;
+    }
+    if (!guard) {
+      const current = await announce(summary, live);
+      if (!current || (await reportSchemas(current, summary, live)) === false) {
+        summary.needsOperator = needsOperator();
+        return summary;
+      }
+    } else if (await guard.blocked()) {
       summary.needsOperator = needsOperator();
       return summary;
     }
@@ -562,7 +624,7 @@ function engine({
     const competing = fresh.length && retries.length;
     while (budget() > 0 && (fresh.length || retries.length)) {
       const item = (retry ? retries : fresh).shift() ?? (retry ? fresh : retries).shift();
-      summary.commands.push(await settle(item));
+      if (!(await take(item))) break;
       if (guard && (await guard.blocked())) break;
       retry = !retry;
     }
@@ -796,5 +858,7 @@ function engine({
     return { ok: checks.every((check) => check.status !== "FAIL"), checks };
   }
 
-  return { doctor, verifyAccount, sync, observeStock, importOffers, importSale, refreshDecision };
+  const inFlight = () => commandEntries().filter(([, entry]) => !SETTLED.includes(entry.state)).length;
+  const pending = () => open(commandEntries().map(([, entry]) => entry));
+  return { doctor, verifyAccount, sync, observeStock, importOffers, importSale, refreshDecision, unresolved: needsOperator, inFlight, pending };
 }

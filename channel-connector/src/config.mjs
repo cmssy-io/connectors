@@ -10,6 +10,7 @@ const ID = /^[a-f0-9]{24}$/;
 const REFUSALS = new Set([
   "FORBIDDEN",
   "UNAUTHENTICATED",
+  "UNAUTHORIZED",
   "NOT_FOUND",
   "CONFLICT",
   "INVALID_INPUT",

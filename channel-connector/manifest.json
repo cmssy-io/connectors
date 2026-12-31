@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "channel-reference",
+  "version": "1.0.0",
+  "auth": { "method": "none" },
+  "config": [],
+  "capabilities": [
+    { "operation": "PUBLISH", "contractVersion": 2, "grants": ["listings:commands", "catalog:content"], "webhooks": [] },
+    { "operation": "UPDATE_CONTENT", "contractVersion": 1, "grants": ["listings:commands", "catalog:content"], "webhooks": [] },
+    { "operation": "UPDATE_PRICE", "contractVersion": 2, "grants": ["listings:commands"], "webhooks": [] },
+    { "operation": "UPDATE_STOCK", "contractVersion": 3, "grants": ["listings:commands"], "webhooks": [] },
+    { "operation": "END", "contractVersion": 1, "grants": ["listings:commands"], "webhooks": [] }
+  ]
+}

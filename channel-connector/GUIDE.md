@@ -136,7 +136,8 @@ contract versions 1, 2 and 3. Repeating `sync` immediately with no changes shoul
 
 ### Diagnostics
 
-`doctor` reports `PASS`, `WARN`, `FAIL` or `UNVERIFIED`. Any `FAIL` sets a nonzero exit code.
+`doctor` reports `PASS`, `WARN`, `FAIL` or `UNVERIFIED`, and `CLAIM` or `NO_GUARANTEE` for the
+[withdrawal guarantee](./LIFECYCLE.md#doctor). Any `FAIL` sets a nonzero exit code.
 `listings:import` and `catalog:content` stay `UNVERIFIED`. Verify the former by submitting an
 import page and the latter by querying `listing.content` for a listing with an approved mapping
 or claiming `PUBLISH` or `UPDATE_CONTENT`.
@@ -161,7 +162,7 @@ or claiming `PUBLISH` or `UPDATE_CONTENT`.
 
 ## Scopes
 
-A scope must be on the connection **and** on the key. A key may select only the fields listed here.
+For API calls, grant the operation scope on both the connection and the key. For outbound signals, the scope check applies to the destination connection. A key may select only the fields listed here.
 Anything else is refused, also when the same type is readable by an operator.
 
 | Operation | Minimum scope | Fields a key may select |
@@ -181,9 +182,7 @@ Anything else is refused, also when the same type is readable by an operator.
 | Signal `listing.command` | `listings:commands` | Section 9 |
 | Signal `listing.changed` | `events:read` and `listings:read` | Section 9 |
 
-`listings:commands` alone cannot read capabilities. Add `listings:read` or `listings:schema`. For
-everything the example does, grant `listings:schema`, `listings:commands`, `catalog:content`,
-`listings:import`, `listings:sync` and `sales:import`.
+`listings:commands` alone cannot read capabilities. Add `listings:read` or `listings:schema`. For the import and publishing demo, grant `listings:schema`, `listings:commands`, `catalog:content`, `listings:import` and `sales:import`. Add `listings:sync` to the connection for import. For optional runtime control, see [Lifecycle](LIFECYCLE.md).
 
 The person who grants a scope must hold these permissions. Listing scopes add nothing to what the key
 may do elsewhere in the API:
@@ -195,6 +194,8 @@ may do elsewhere in the API:
 | `listings:commands` | `models:view`, `models:edit`, `models:publish` |
 | `catalog:content` | `models:view`, `media:view` |
 | `sales:import` | `orders:view`, `orders:manage` |
+| `events:read` | `webhooks:view` |
+| `connector:runtime` | `integrations:manage` |
 
 **Operator only:** `listing.commandsEnabled`, `salesImport.createAccount`, `assignAccount`, `assignListingIntegration`,
 `listing.approveContentMapping`, `requestSchema`, `ensureDraft`, `saveDraft`, `validate`,
