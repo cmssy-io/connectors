@@ -61,9 +61,9 @@ All four use the existing authenticated transport `execute(query, variables)`, w
 
 ```graphql
 query RuntimeGeneration($fingerprint: String!) { integration { runtimeGeneration(fingerprint: $fingerprint) } }
-mutation Runtime($input: JSON!) { integration { claimRuntime(input: $input) } }
-mutation Runtime($input: JSON!) { integration { pollRuntime(input: $input) } }
-mutation Runtime($input: JSON!) { integration { reportRuntime(input: $input) } }
+mutation Claim($input: JSON!) { integration { claimRuntime(input: $input) } }
+mutation Poll($input: JSON!) { integration { pollRuntime(input: $input) } }
+mutation Report($input: JSON!) { integration { reportRuntime(input: $input) } }
 ```
 
 ```jsonc
@@ -136,6 +136,25 @@ await worker.report({ observed: "RUNNING", inFlight: 0, ack: true, streams: [] }
 - `runOnce(worker, check)` is one pass without a timer: poll, mark work in flight before each check, call `check(stream, gate)` for each stream in `intake`, poll again, report the samples, and acknowledge `PAUSE`, `RESUME` or a `SYNC_NOW` it ran. `check` resolves to `{ result, changed, backlog }` and throws only when the outcome of its own work is unknown; `runOnce` then reports `UNKNOWN`. It leaves `RECOVER` outstanding because it performs no readback. When to call it is the host's decision.
 - In a long check, call `await gate()` after the last asynchronous read and immediately before claiming work or dispatching a write. This polls the current session inside the running pass. A false result stops intake. A thrown error means the session was lost. Recheck any shorter local or command deadline after that await. Never call `worker.poll()` from a check. It rejects with `BUSY`. The cached intake alone cannot detect a new pause.
 
+```js
+const check = async (stream, gate) => {
+  const items = await readMarketplace(stream);   // reads only
+  if (!items.length) return { result: "SUCCESS", changed: false, backlog: 0 };
+  if (!(await gate())) return { result: "SUCCESS", changed: false, backlog: items.length };
+  const claim = await claimOne(items[0]);         // claim only after a gate
+  if (!(await gate())) {                          // a pause arrived after the claim: settle it, do not write
+    await releaseOrReport(claim);                 // your claim contract decides: release, or leave it for the next turn
+    return { result: "SUCCESS", changed: false, backlog: items.length };
+  }
+  await writeOne(claim);                          // write only after its own gate
+  return { result: "SUCCESS", changed: true, backlog: items.length - 1 };
+};
+```
+
+- `gate()` polls the session and resolves to `true` only while `desired` is `RUNNING`, the stream is enabled and nothing is `UNKNOWN`. Inside `runOnce`, `worker.state().intake` is not refreshed by it, so rely on the result of `gate()`, not on `intake`. Call `gate()` before **every** claim and again before **every** write: a claim is asynchronous, so a pause can arrive between the two. Handle an empty read first, with `backlog: 0` and no gate. Work already claimed when a gate answers false is never written: settle it by your claim contract (release it, or leave it recorded as unresolved), and throw only when you cannot tell what happened.
+- A pause seen by `gate()` is a clean interruption: return a result for what finished and start nothing new. A throw from `check` means the outcome of its own work is unknown and the pass reports `UNKNOWN`. Do not throw for a pause.
+- A `PAUSE` that arrives during a read is seen at the next gate or poll. It can take one more turn to be acknowledged.
+
 Hosted (`MANAGED`) and external (`SELF_HOSTED`) workers use the same client and protocol. The hosting mode is part of the approved binding, so each has its own fingerprint and session.
 
 ## Run offline
@@ -148,6 +167,27 @@ npm run demo  # a session against the in-memory model
 ```
 
 Nothing here opens a socket or reads a credential. `fake-cmssy.mjs` models the contract for tests and the demo; it is not the Cmssy implementation, and its error codes are not part of the contract.
+
+To try a worker without a workspace, build the model and drive it as the manager:
+
+```js
+import { randomUUID } from "node:crypto";
+import { createFakeCmssy } from "./fake-cmssy.mjs";
+import { createRuntimeWorker, runOnce } from "./index.mjs";
+
+const cmssy = createFakeCmssy({ now: Date.now });   // `now` is required
+const worker = createRuntimeWorker({ execute: cmssy.execute, fingerprint: cmssy.fingerprint });
+const ask = (action, streams) => cmssy.operator.request({
+  fingerprint: cmssy.fingerprint, expectedVersion: cmssy.operator.runtime().version,
+  requestId: randomUUID(), action, ...(streams && { streams }),
+});
+await worker.claim();
+ask("RESUME", ["ORDERS"]);
+await runOnce(worker, async () => ({ result: "SUCCESS", changed: false, backlog: 0 }));
+cmssy.revoke();                                    // the next call stops the worker
+```
+
+`operator.request(input)` takes the `requestRuntime` input, `operator.runtime()` returns the operator view and `revoke()` removes access, so the next call stops with `TRANSPORT_FAILED`. The model has no HTTP transport, no key checks and no revisions. It is not evidence of server behavior.
 
 Use `runtimeConformance` from `conformance.mjs` with the same test adapter shape as `runtime.test.mjs`.
 
