@@ -14,7 +14,7 @@ const AUDIT = "status, receiptId, actor, evidenceDigest])).digest";
 const MUTANTS = [
   ["restored intent", "row.generation !== null && ", ""],
   ["inspect authority", '  await check("INSPECT");\n', ""],
-  ["readback authority", "    await check(phase);\n    const started", "    const started"],
+  ["readback authority", "      await check(phase);\n", ""],
   ["settle authority", '    await check("SETTLE");\n', ""],
   ["terminal status", '|| !["SUCCEEDED", "REJECTED"].includes(status)) return null;', ") return null;"],
   ["exact reply", "if (!isDeepStrictEqual(identity, request) || ", "if ("],

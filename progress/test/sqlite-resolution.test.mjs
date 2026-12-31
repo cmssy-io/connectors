@@ -305,3 +305,22 @@ test("a stale checkpoint cannot be replaced between audit and settlement", async
   await refused(resolve({ effect: swapped }), "FINGERPRINT_CONFLICT");
   await untouched("a valid second cursor cannot justify an invalid first one");
 });
+
+for (const [name, code, takeover] of [["a worker took over", "LEASE_LOST", true], ["the lease merely expired", "LEASE_EXPIRED", false]])
+  test(`audit evidence that arrives after ${name} settles nothing`, async (t) => {
+    const { store, part, untouched, resolve } = await ambiguous(t);
+    let next;
+    await refused(resolve({ ttlMs: 400, async evidence() {
+      await new Promise((done) => setTimeout(done, 450));
+      if (takeover) next = await store.claim({ resource, owner: "worker", ttlMs: 30000 });
+      return entry;
+    } }), code);
+    await untouched("an operator without a live lease settled the effect from a late audit entry");
+    next ??= await store.claim({ resource, owner: "worker", ttlMs: 30000 });
+    assert.deepEqual((await store.unresolved(next)).map((row) => row.operationId), ["event-1"],
+      "the late resolution released the successor's lease or dropped the intent it must reconcile");
+    await store.release(next);
+    const settled = await resolve();
+    assert.deepEqual(settled.result, { remoteId: auditDigest("SUCCEEDED"), code: "OPERATOR" });
+    assert.equal((await part.read()).cursor, "after-1");
+  });

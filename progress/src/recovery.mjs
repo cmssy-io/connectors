@@ -7,6 +7,7 @@ function fail(code) {
 }
 
 function prepare(effect, owner, ttlMs) {
+  if (!effect || typeof effect !== "object") fail("INVALID");
   const { scope } = scopeOf(effect.scope);
   const { resource } = claimOf({ resource: effect.resource, owner, ttlMs });
   if (scope.environment !== resource.environment) fail("INVALID");
@@ -34,6 +35,22 @@ async function observe(call, request, source) {
   } catch {
     // Includes lost replies, malformed responses and a receiver that has not indexed the write yet.
     return null;
+  }
+}
+
+async function retireUnsent(part, restoreId, operationId) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const { revision } = await part.read();
+      await part.commit({
+        restoreId, expectedRevision: revision,
+        outcomes: [{ operationId, status: "FAILED", result: { code: "NOT_DISPATCHED" } }],
+      });
+      return;
+    } catch (error) {
+      // Do not turn a failed cleanup into permission to retry a write.
+      if (error?.code !== "REVISION_CONFLICT") return;
+    }
   }
 }
 
@@ -88,18 +105,24 @@ async function run({ store, owner, ttlMs, effect, approvalFingerprint, authorize
       revision = begun.revision;
     }
 
-    // A successful begin can reach the worker after takeover or revocation.
-    await check(phase);
-    const started = Date.now();
-    const monotonic = performance.now();
-    await store.renew(fence, ttlMs);
-    const latest = await part.read();
-    if (!existing && latest.mode !== "ACTIVE") fail("BLOCKED");
-    if (latest.revision !== revision) fail("REVISION_CONFLICT");
-    // A reply may be delayed past the lease even when the store renewed it.
-    const now = Date.now();
-    if (now < started || now - started >= ttlMs || performance.now() - monotonic >= ttlMs)
-      fail("LEASE_EXPIRED");
+    try {
+      const started = Date.now();
+      const monotonic = performance.now();
+      await store.renew(fence, ttlMs);
+      // Recheck authority after renewal, then check for blocks during authorization.
+      await check(phase);
+      const latest = await part.read();
+      if (!existing && latest.mode !== "ACTIVE") fail("BLOCKED");
+      if (latest.revision !== revision) fail("REVISION_CONFLICT");
+      const now = Date.now();
+      if (now < started || now - started >= ttlMs || performance.now() - monotonic >= ttlMs)
+        fail("LEASE_EXPIRED");
+    } catch (error) {
+      // Only this invocation knows its fresh intent has never crossed dispatch.
+      // No cursor or remote receipt. If the lease has passed, leave it pending.
+      if (!existing) await retireUnsent(part, restoreId, operationId);
+      throw error;
+    }
     const outcome = await observe(existing ? readback : dispatch, request, operator ? "OPERATOR" : phase);
     if (!outcome) return { status: "UNKNOWN" };
     await check("SETTLE");
