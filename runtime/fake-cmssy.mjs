@@ -60,7 +60,11 @@ export function createFakeCmssy({ hostingMode = "SELF_HOSTED", authorized = STRE
 
   function authorizeWorker(input) {
     authorize(input);
-    if (state.enabled.some((stream) => !workerStreams.includes(stream))) reject("FORBIDDEN");
+    if (state.enabled.every((stream) => workerStreams.includes(stream))) return;
+    if (state.command?.action !== "PAUSE" || state.unknown) reject("FORBIDDEN");
+    if (input.observed !== undefined && (input.streams?.length !== 0 ||
+      (input.observed !== "PAUSED" && !(input.observed === "DRAINING" && input.inFlight <= inFlight))))
+      reject("FORBIDDEN");
   }
 
   function checkSession(input) {
