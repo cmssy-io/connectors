@@ -881,6 +881,9 @@ przypisania.
 - **Sprawdź wynik zapisu.** Odzyskaj wynik po trwałym kluczu
   żądania i odczycie, potem zgłoś to, co pokazuje marketplace. Bez dowodu zgłoś `UNKNOWN`. Żadnych
   ponowień na ślepo.
+- **Raport zera nie przenosi stanu.** Cmssy przenosi sztuki do innej oferty tylko na podstawie
+  [dowodu wycofania](./WITHDRAWAL.pl.md), który samo zweryfikowało. Konektor nie może go dostarczyć.
+  Bez zadeklarowanej gwarancji wynik pozostaje `UNKNOWN` i nic nie przenosi się automatycznie.
 
 | Kod | Co zrobić |
 | --- | --- |

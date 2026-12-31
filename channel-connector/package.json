@@ -10,6 +10,8 @@
     "doctor": "node --env-file-if-exists=.env scripts/doctor.mjs",
     "sync": "node --env-file-if-exists=.env scripts/sync.mjs",
     "test": "node --experimental-sqlite --test test/*.test.mjs conformance/*.test.mjs",
-    "conformance": "node --test conformance/*.test.mjs"
+    "conformance": "node --test conformance/*.test.mjs",
+    "withdrawal": "node scripts/withdrawal.mjs",
+    "withdrawal:mutants": "node scripts/withdrawal-mutants.mjs"
   }
 }
