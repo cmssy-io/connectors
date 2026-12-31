@@ -97,7 +97,7 @@ test("durable intent precedes dispatch, resolution follows the matching report",
   for (const check of calls.checks)
     assert.deepEqual(check, { operation: "PUBLISH", fingerprint: "a".repeat(64) });
   assert.doesNotMatch(JSON.stringify(partition), /leaseToken|Blue mug|ci_/);
-  assert.deepEqual(Object.keys(worker), ["sync", "unresolved", "inFlight", "pending", "refreshDecision", "fingerprint"],
+  assert.deepEqual(Object.keys(worker), ["sync", "unresolved", "waiting", "inFlight", "pending", "refreshDecision", "fingerprint"],
     "Unfenced imports or schema writes must not be reachable");
   assert.equal(await worker.refreshDecision("any"), "UNKNOWN", "A managed commitment is released by the operator's restore, never by a readback");
 });
