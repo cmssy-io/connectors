@@ -1,0 +1,16 @@
+{
+  "name": "cmssy-connector-runtime",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "exports": {
+    ".": "./index.mjs",
+    "./conformance": "./conformance.mjs",
+    "./fake": "./fake-cmssy.mjs"
+  },
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "demo": "node demo.mjs",
+    "mutants": "node mutants.mjs"
+  }
+}

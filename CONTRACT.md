@@ -8,6 +8,8 @@ The host resolves an authorised installation from Cmssy. The connector never rea
 - Store intent with a stable operationId and request fingerprint before external effects. Reject reuse with different input. Keep unresolved effects pending. Commit outcomes, mapping or cycle changes and progress together with a revision precondition. Do not advance over unresolved work. A restored backup cannot prove what happened later. Block dispatch until verified against external evidence.
 - No credentials or raw customer payloads in operational exports. No live execution in this release. A separate ownership lease and reconciliation are required before enabling a managed writer. Local and hosted stores must pass the same contract tests.
 
+Pause, resume, sync and recovery of an approved installation follow the [connector runtime contract](./runtime/README.md). It carries control only and grants no marketplace access.
+
 ## Installation API
 
 In the admin GraphQL API a manager calls `integration.bindConnector(id, revision, target)`, then queries `integration.reviewConnector(id, revision, manifest)` using the returned revision. Review the exact version, environment, account, hosting mode and requested capabilities. Submit that manifest, revision and returned fingerprint to `integration.approveConnector`. All three operations need a workspace session with integration view, manage and the rights to grant the installation scopes. The approval flow uses a v1 manifest. The v1 SDK upgrade comparison remains advisory. An explicit replacement always needs v2 approval.
