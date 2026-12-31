@@ -37,6 +37,7 @@ const MUTANTS = [
   ["sample result enum", "RESULTS.includes(sample.result) && ", ""],
   ["changed only on success", '(!sample.changed || sample.result === "SUCCESS") && ', ""],
   ["backlog shape", "(sample.backlog === null || count(sample.backlog))", "true"],
+  ["PAUSED implies requested pause", '(ack || observed !== "PAUSED" || view.desired === "PAUSED") &&', ""],
   ["PAUSED means drained", '(observed !== "PAUSED" || inFlight === 0) &&', ""],
   ["DRAINING means outstanding", 'inFlight > 0 && view.desired === "PAUSED"', 'view.desired === "PAUSED"'],
   ["DRAINING implies paused", 'inFlight > 0 && view.desired === "PAUSED"', 'inFlight > 0'],

@@ -306,3 +306,21 @@ test("an unacknowledged pause cannot be overtaken by a resume", async () => {
   await assert.rejects(worker.poll(), { code: "RESPONSE_MISMATCH" });
   assert.deepEqual(worker.state().intake, []);
 });
+
+test("a worker missing stream grants can only confirm the stop", async () => {
+  const cmssy = createFakeCmssy({ workerStreams: ["ORDERS"], now: () => 0 });
+  const { fingerprint } = cmssy;
+  cmssy.operator.request({ fingerprint, requestId: REQUEST, expectedVersion: 0, action: "RESUME", streams: ["PAYMENTS"] });
+  cmssy.operator.request({ fingerprint, requestId: WORKER, expectedVersion: 1, action: "PAUSE" });
+  const worker = connect(cmssy, { fingerprint });
+  await worker.claim();
+  assert.equal((await worker.poll()).command.action, "PAUSE");
+  const stop = { observed: "PAUSED", ack: true, streams: [], inFlight: 0 };
+  for (const [observed, inFlight] of [["UNKNOWN", 0], ["DRAINING", 1]]) {
+    await assert.rejects(cmssy.execute(OPERATIONS.reportRuntime, { input: {
+      ...stop, fingerprint, workerId: WORKER, generation: 1, sequence: 2, version: 2, observed, inFlight, ack: false,
+    } }), { code: "FORBIDDEN" });
+  }
+  assert.equal((await worker.report(stop)).command, null);
+  await assert.rejects(worker.poll(), { code: "TRANSPORT_FAILED" });
+});
