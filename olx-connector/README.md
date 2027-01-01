@@ -70,6 +70,24 @@ Po utracie odpowiedzi ponów komendę. Cmssy pamięta ostatnią przyjętą stron
 
 Polecenie przekazuje identyfikatory ofert, kategorię, stan, skrót porównawczy i rozpoznaną stałą cenę PLN. Pomija dane kontaktowe, opisy i zdjęcia. Nie wyprowadza SKU z `external_id` ani zapasu z widoczności. Zatrzymuje się przy nieznanym statusie lub przekroczeniu 250 000 surowych wierszy w przebiegu. Nie tworzy produktów, nie wznawia ogłoszeń ani nie zmienia stanów.
 
+### Opcjonalne dopasowanie ogłoszeń do SKU
+
+Przed pierwszym odczytem przygotuj zatwierdzony eksport powiązań dla jednego sprzedawcy. Użyj jego identyfikatorów ogłoszeń OLX i SKU produktów lub wariantów. Gdy nie masz pewnych powiązań, pozostaw obie opcje puste. Podgląd nadal zadziała. Oferty bez przypisania i bez SKU wymagają wyjaśnienia w planie katalogu.
+
+Zapisz plik TSV w UTF-8 poza repozytorium i ogranicz dostęp do operatora. Pierwszy wiersz zawiera kolejno `v1`, ID workspace’u, ID integracji, `CMSSY_ACCOUNT_ID` i `OLX_SELLER_ID`. Dalej podaj po dwie kolumny. Separatorem jest pojedynczy tabulator. Przykład ze sztucznymi danymi
+
+```tsv
+v1	aaaaaaaaaaaaaaaaaaaaaaaa	bbbbbbbbbbbbbbbbbbbbbbbb	111111111111111111111111	42
+101	ETUI-01
+102	ETUI-01
+103	ETUI-02
+```
+
+- Dopuszczalne jest wiele ogłoszeń dla jednego SKU. ID ogłoszenia musi być dodatnią liczbą zapisaną bez zer wiodących i wystąpić tylko raz. SKU musi być w NFC, bez skrajnych spacji i znaków sterujących, do 256 jednostek UTF-16. Limit pliku to 32 MiB i 250 000 powiązań.
+- Ustaw `OLX_SKU_MAP_FILE` na ścieżkę pliku i `OLX_SKU_MAP_SHA256` na zatwierdzony skrót jego bajtów (64 małe znaki szesnastkowe). Na macOS sprawdzisz go poleceniem `shasum -a 256 "/ścieżka/do/mapy.tsv"`. Sprawdź treść przed zatwierdzeniem. Skrót pozwala wykryć zmianę pliku, poprawność powiązań potwierdza operator.
+- Zachowaj dokładnie ten plik, ustawienia i katalog stanu na oba przebiegi. CLI używa `.state` automatycznie. Przy bezpośrednim wywołaniu `discoverAccount` przekaż również katalog stanu jako piąty argument. Po awarii przywróć je razem. Przy zmianie mapy lub utracie dowodu poprzedniego przebiegu rozpocznij nowy skan. Dotyczy to też aktualizacji starszego konektora na granicy przebiegów.
+- Do podglądu w Cmssy trafia SKU dla pasujących aktywnych ogłoszeń. Konektor nie wysyła całego pliku. Zapas pozostaje nieznany. Dopasowanie nie upoważnia do sprzedaży ani zmiany ogłoszenia.
+
 **Granica testów.** Transport OLX sprawdziliśmy na danych syntetycznych. Przed pilotażem potwierdź na autoryzowanym koncie sposób liczenia aktywnych ogłoszeń, format statusów, kolejność i dostęp do głębokich stron. Przy braku potwierdzenia nie przejmuj obsługi katalogu.
 
 ## Przejęcie istniejących ogłoszeń - próba offline
