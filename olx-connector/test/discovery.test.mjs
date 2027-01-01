@@ -398,3 +398,40 @@ test("stale server work after an acknowledgement cannot replay the prior sequenc
   assert.equal(s.sent.length, 1);
   assert.equal(s.calls.length, 2);
 });
+
+test("a direct reader cannot silently drop a map at the pass boundary", async () => {
+  const values = new Map();
+  const journal = {
+    get: (key) => values.get(key),
+    put: (key, value) => values.set(key, value),
+  };
+  const page = shop();
+  await page.run({ journal, loadSkuMap: () => ({ pin: "c".repeat(64), lookup: () => "CASE" }) });
+  const next = shop({ work: () => ({ ...base, pass: 2, status: "VERIFYING" }) });
+  await assert.rejects(next.run({ journal }), /SKU map/);
+  await assert.rejects(next.run(), /persistent journal/);
+  assert.deepEqual(next.calls, []);
+});
+
+test("an unacknowledged empty pass cannot authorize a stale host to resume", async () => {
+  const values = new Map();
+  const journal = {
+    get: (key) => values.get(key),
+    put: (key, value) => values.set(key, value),
+  };
+  const page = shop({ data: () => [] });
+  const port = {
+    work: () => base,
+    submit: () => { throw new Error("offline"); },
+  };
+  await assert.rejects(page.run({ journal, port }), /offline/);
+  const next = shop({ work: () => ({ ...base, pass: 2, status: "VERIFYING" }) });
+  await assert.rejects(next.run({ journal }), /discovery journal/);
+  assert.deepEqual(next.calls, []);
+
+  // Acknowledged empty passes can advance.
+  const empty = shop({ data: () => [] });
+  assert.equal((await empty.run({ journal })).status, "CONTINUE");
+  const waiting = shop({ work: () => ({ ...base, pass: 2, status: "VERIFYING" }), limited: true });
+  assert.equal((await waiting.run({ journal })).status, "WAITING");
+});

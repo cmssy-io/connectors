@@ -5,6 +5,7 @@ import { createCommerceApi } from "@cmssy/core/commerce";
 import { discoveryPort } from "../../channel-connector/src/discovery-wire.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
 import { OlxError, OlxRateLimit, identifier, createOlxReader } from "./olx.mjs";
+import { readSkuMap } from "./discovery-sku.mjs";
 import { discoveryOffer } from "./discovery-offer.mjs";
 
 const MAX_ROWS = 250_000;
@@ -69,7 +70,7 @@ function waitUntil(value, now) {
 
 // Only Cmssy commits offers. Never turn an arbitrary
 // provider URL or opaque input into a request.
-function checkpoint(work, source, expectedActive, offset, sequence) {
+function checkpoint(work, source, expectedActive, offset, sequence, pin) {
   const tag = digest([
     source,
     work.accountId,
@@ -78,10 +79,11 @@ function checkpoint(work, source, expectedActive, offset, sequence) {
     sequence,
     expectedActive,
     offset,
+    ...(pin ? [pin] : []),
   ]);
   return "olx1." + offset + "." + tag;
 }
-function resume(work, source, expectedActive) {
+function resume(work, source, expectedActive, pin) {
   if (!work.nextSequence) {
     requireValid(work.cursor === null);
     return 0;
@@ -93,9 +95,37 @@ function resume(work, source, expectedActive) {
   );
   requireValid(
     work.cursor ===
-      checkpoint(work, source, expectedActive, offset, work.nextSequence),
+      checkpoint(work, source, expectedActive, offset, work.nextSequence, pin),
   );
   return offset;
+}
+
+// The server resets its cursor between passes. A stale local selection
+// alone is not evidence that this host finished the preceding pass.
+function checkSelection(work, journal, pin, expectedActive) {
+  const prior = journal?.get("skuMap");
+  const scan = work.scanId;
+  if (prior?.scan === scan) {
+    if (prior.pin !== pin || prior.expectedActive !== expectedActive)
+      throw new OlxError(
+        "Restore the OLX SKU map and count or start a new scan",
+      );
+    if (
+      work.pass > 1 &&
+      work.nextSequence === 0 &&
+      prior.finalPass !== work.pass - 1
+    )
+      throw new OlxError(
+        "Restore the OLX discovery journal or start a new scan",
+      );
+  } else {
+    if (
+      (work.pass > 1 && work.nextSequence === 0) ||
+      (pin && (!journal || work.pass !== 1 || work.nextSequence !== 0))
+    )
+      throw new OlxError("Start a new OLX scan with a persistent journal");
+    journal?.put("skuMap", { scan, pin, expectedActive });
+  }
 }
 
 /**
@@ -111,6 +141,7 @@ export async function discover({
   now = Date.now,
   maxPages = 20,
   journal = undefined,
+  loadSkuMap = undefined,
 }) {
   requireValid(typeof accountId === "string" && ID.test(accountId));
   requireValid(
@@ -130,6 +161,7 @@ export async function discover({
   let offset = 0;
   let anchor = null;
   let acknowledged = null;
+  let skuMap;
   for (let reads = 0; reads < maxPages; reads++) {
     const work = await port.work(source);
     if (scan !== null && work !== null) requireValid(scan === work?.scanId);
@@ -152,8 +184,11 @@ export async function discover({
                 work.cursor === acknowledged.cursor))),
       );
     }
+    if (scan === null) skuMap = loadSkuMap?.();
     scan = work.scanId;
-    const start = resume(work, source, expectedActive);
+    const pin = skuMap?.pin ?? null;
+    const start = resume(work, source, expectedActive, pin);
+    checkSelection(work, journal, pin, expectedActive);
     const position = digest([
       source,
       accountId,
@@ -223,7 +258,10 @@ export async function discover({
       ids.add(id);
       if (INACTIVE.has(row.status)) continue;
       if (row.status !== "active") throw new OlxError("Unknown OLX status");
-      offers.push(discoveryOffer(row, at));
+      const offer = discoveryOffer(row, at);
+      // Cmssy includes SKU independently in the agreement of both passes.
+      if (skuMap) offer.sku = skuMap.lookup(id);
+      offers.push(offer);
       // Leave the untouched suffix at the next committed offset.
       if (offers.length === work.sessionRemaining) break;
     }
@@ -243,7 +281,24 @@ export async function discover({
     }
     const nextCursor = final
       ? null
-      : checkpoint(work, source, expectedActive, offset, work.nextSequence + 1);
+      : checkpoint(
+          work,
+          source,
+          expectedActive,
+          offset,
+          work.nextSequence + 1,
+          pin,
+        );
+    // A non-null server cursor already proves the selected map. With no
+    // accepted page, wait for the final acknowledgement before rollover.
+    const savePass = () =>
+      journal?.put("skuMap", {
+        scan,
+        pin,
+        expectedActive,
+        finalPass: work.pass,
+      });
+    if (final && work.cursor !== null) savePass();
     const saved = await port.submit({
       scanId: scan,
       pass: work.pass,
@@ -257,6 +312,8 @@ export async function discover({
     acknowledged = saved;
     requireValid(saved?.scanId === scan);
     const result = check(saved, accountId, now());
+    if (final && work.cursor === null && saved.pass === work.pass + 1)
+      savePass();
     if (result) return result;
     requireValid(
       final
@@ -277,6 +334,8 @@ export async function discoverAccount(
   transport = fetch,
   stateRoot = undefined,
 ) {
+  if (!stateRoot)
+    throw new OlxError("Provide a persistent OLX discovery journal");
   const count = env.OLX_EXPECTED_ACTIVE;
   if (
     typeof count !== "string" ||
@@ -299,13 +358,15 @@ export async function discoverAccount(
     config.integrationId,
     account,
   ]);
-  const journal = stateRoot
-    ? openJournal({ dir: join(stateRoot, "discovery", scope), scope })
-    : undefined;
+  const journal = openJournal({
+    dir: join(stateRoot, "discovery", scope),
+    scope,
+  });
   try {
     return await discover({
       journal,
       port: discoveryPort(cmssy),
+      loadSkuMap: () => readSkuMap(config, account, env),
       accountId: config.accountId,
       expectedActive: Number(count),
       reader: {
@@ -327,6 +388,6 @@ export async function discoverAccount(
       },
     });
   } finally {
-    journal?.close();
+    journal.close();
   }
 }

@@ -15,6 +15,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readSkuMap } from "../src/discovery-sku.mjs";
 import { discover } from "../src/discovery.mjs";
 import { discoveryOffer } from "../src/discovery-offer.mjs";
 import { createOlxReader } from "../src/olx.mjs";
@@ -119,7 +123,7 @@ function createServer(/** @type {any} */ o) {
     if (offer.namespace !== "adverts") reject("OFFER_NAMESPACE");
     if (!/^[1-9]\d*$/.test(offer.externalOfferId)) reject("OFFER_ID");
     if (offer.state !== "ACTIVE") reject("OFFER_STATE"); // removed rows never leave the reader
-    if (offer.sku != null || offer.quantity != null) reject("OFFER_INVENTED"); // no SKU/stock guessing
+    if (offer.sku !== (o.keys?.get(offer.externalOfferId) ?? null) || offer.quantity !== null) reject("OFFER_INVENTED"); // no SKU/stock guessing
     if (!/^[0-9a-f]{64}$/.test(offer.fingerprint)) reject("OFFER_FINGERPRINT");
     if (offer.categoryId != null && !/^[1-9]\d*$/.test(offer.categoryId)) reject("OFFER_CATEGORY");
     if (offer.price !== undefined) {
@@ -245,7 +249,9 @@ function createWorld(/** @type {any} */ o) {
     const used = process.memoryUsage().heapUsed;
     if (used > mem.peak) mem.peak = used;
   };
+  const state = new Map();
   const world = /** @type {any} */ ({
+    journal: { get: (k) => state.get(k), put: (k, v) => state.set(k, v) },
     seller, rows, clock, truth, log, mem, recompute, faults: [], lostPending: false, lost: [],
     loseReply: false, leaks: new Set(), expected: o.expected ?? truth.size,
     accountId: o.accountId ?? hex("a"), scanId: o.scanId ?? hex("5"),
@@ -293,12 +299,12 @@ function createWorld(/** @type {any} */ o) {
   const buildReader = () => createOlxReader({ token: "fixture", sellerId: seller, transport: world.transport });
   const buildServer = (/** @type {any} */ snapshot) =>
     createServer({
-      snapshot, seller, accountId: world.accountId, scanId: world.scanId, expectedActive: world.expected,
+      snapshot, seller, keys: o.keys, accountId: world.accountId, scanId: world.scanId, expectedActive: world.expected,
       now: clock.now, consentExpiresAt: world.consentExpiresAt,
     });
   world.server = buildServer(undefined);
   world.reader = buildReader();
-  // Restart = new process: only what the server serialized survives.
+  // Restart retains serialized server state and the installation journal.
   world.restart = () => {
     world.server = buildServer(JSON.parse(JSON.stringify(world.server.snapshot())));
     world.reader = buildReader();
@@ -334,7 +340,7 @@ async function attempt(/** @type {any} */ world, extra = {}) {
   try {
     world.afterInactive = null;
     const result = await discover({
-      port: world.port, reader: world.reader, accountId: world.accountId,
+      journal: world.journal, port: world.port, reader: world.reader, accountId: world.accountId,
       expectedActive: world.expected, now: world.clock.now, maxPages: 64, ...extra,
     });
     const text = JSON.stringify(result);
@@ -464,6 +470,43 @@ for (const active of [10_000,20_000,20_001, 50_001]) {
     assert.equal(world.server.view().stats.submits, submits);
   });
 }
+
+test("50 001 active adverts with approved SKU groups survive waits and a lost reply", { timeout: 300_000 }, async (t) => {
+  const keys = new Map();
+  const world = createWorld({ active: 50_001, keys });
+  const dir = mkdtempSync(join(tmpdir(), "olx-sku-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = { workspaceId: hex("b"), integrationId: hex("c"), accountId: world.accountId };
+  const lines = [["v1", config.workspaceId, config.integrationId, config.accountId, world.seller].join("\t")];
+  // Every fifth advert is unresolved. The other four share a product.
+  let index = 0;
+  for (const id of world.truth.keys()) {
+    const group = Math.floor(index / 5);
+    if (++index % 5 === 0) continue;
+    keys.set(id, "CASE-" + group);
+    lines.push(id + "\tCASE-" + group);
+  }
+  const text = lines.join("\n");
+  const file = join(dir, "keys.tsv");
+  writeFileSync(file, text, { mode: 0o600 });
+  const env = {
+    OLX_SKU_MAP_FILE: file,
+    OLX_SKU_MAP_SHA256: createHash("sha256").update(text).digest("hex"),
+  };
+  const extra = { loadSkuMap: () => readSkuMap(config, world.seller, env) };
+  world.loseReply = true;
+  world.measure();
+  const start = performance.now();
+  const run = await drive(world, { extra, restartOnWaiting: true });
+  assert.equal(run.result.status, "COMPLETE");
+  assert.equal(run.waits, 5);
+  assert.equal(run.restarts, 6);
+  assert.equal(keys.size, 40_001);
+  assert.equal(world.server.view().totalOffers, 100_002);
+  assertSound(world);
+  assertBounded(world, run);
+  report(t, world, start, run);
+});
 
 test("lost reply after the first page past the 20 000 boundary: restart resumes without gap or duplicate", { timeout: 300_000 }, async (t) => {
   const world = createWorld({ active: 20_001 });
