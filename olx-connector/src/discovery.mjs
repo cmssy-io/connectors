@@ -114,10 +114,12 @@ function checkSelection(work, journal, pin, expectedActive) {
       work.pass > 1 &&
       work.nextSequence === 0 &&
       prior.finalPass !== work.pass - 1
-    )
+    ) {
+      if (expectedActive === 0 && prior.pendingEmpty === work.pass - 1) return prior.pendingEmpty;
       throw new OlxError(
         "Restore the OLX discovery journal or start a new scan",
       );
+    }
   } else {
     if (
       (work.pass > 1 && work.nextSequence === 0) ||
@@ -188,7 +190,26 @@ export async function discover({
     scan = work.scanId;
     const pin = skuMap?.pin ?? null;
     const start = resume(work, source, expectedActive, pin);
-    checkSelection(work, journal, pin, expectedActive);
+    const pending = checkSelection(work, journal, pin, expectedActive);
+    if (pending) {
+      // The server already moved forward. An identical earlier empty page
+      // can only replay its receipt. A conflict must stop before any OLX read.
+      const proof = await port.submit({
+        scanId: scan,
+        pass: pending,
+        sequence: 0,
+        cursor: null,
+        nextCursor: null,
+        final: true,
+        declaredTotal: expectedActive,
+        offers: [],
+      });
+      requireValid(proof?.scanId === scan);
+      const paused = check(proof, accountId, now());
+      if (paused) return paused;
+      requireValid(proof.pass === work.pass && proof.nextSequence === 0 && proof.cursor === null);
+      journal.put("skuMap", { scan, pin, expectedActive, finalPass: pending });
+    }
     const position = digest([
       source,
       accountId,
@@ -258,6 +279,10 @@ export async function discover({
       ids.add(id);
       if (INACTIVE.has(row.status)) continue;
       if (row.status !== "active") throw new OlxError("Unknown OLX status");
+      // Empty receipts do not identify a SKU mapping. Never emit offers
+      // under a zero count, even if another host completed the empty pass.
+      if (expectedActive === 0)
+        throw new OlxError("Verify the OLX active count and start a new scan");
       const offer = discoveryOffer(row, at);
       // Cmssy includes SKU independently in the agreement of both passes.
       if (skuMap) offer.sku = skuMap.lookup(id);
@@ -299,6 +324,17 @@ export async function discover({
         finalPass: work.pass,
       });
     if (final && work.cursor !== null) savePass();
+    if (final && work.cursor === null && expectedActive === 0) {
+      // If the request fails before commit, the same pass still needs
+      // the preceding confirmation. Only an acknowledged pass replaces it.
+      journal?.put("skuMap", {
+        scan,
+        pin,
+        expectedActive,
+        finalPass: journal.get("skuMap")?.finalPass ?? null,
+        pendingEmpty: work.pass,
+      });
+    }
     const saved = await port.submit({
       scanId: scan,
       pass: work.pass,

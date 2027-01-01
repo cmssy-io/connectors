@@ -68,6 +68,10 @@ Lokalne sesje trafiają do `.state/credentials.sqlite`. Chroń katalog prawami 7
 
 Po utracie odpowiedzi ponów komendę. Cmssy pamięta ostatnią przyjętą stronę. Lokalny dziennik w `.state/discovery` pozwala wznowić odczyt po stronach z samymi nieaktywnymi ogłoszeniami. Zmiana liczby aktywnych ofert w trakcie skanu wymaga ponownego potwierdzenia liczby i nowej sesji. Przy 50 001 aktywnych ofertach dwa odczyty wymagają co najmniej sześciu okien, czyli pięciu przerw. Jeśli ostatnia oferta wyczerpie limit, na sprawdzenie końca katalogu trzeba poczekać do kolejnego okna. Zaplanuj odpowiednią ważność zgody. Zachowaj katalog stanu również po przekroczeniu limitu OLX. Zapisany termin wznowienia chroni przed ponownym odczytem po utracie odpowiedzi.
 
+Jeśli zadeklarujesz zero aktywnych ogłoszeń i konektor odczyta aktywną ofertę, zatrzyma skan. Zweryfikuj wtedy liczbę i zacznij nowy skan. Po wznowieniu konektor pomija już odczytane strony, więc może nie wykryć późniejszych zmian na tych stronach. Po utracie potwierdzenia pustego przebiegu przy `OLX_EXPECTED_ACTIVE=0` konektor sprawdza w Cmssy, czy ostatnia pusta strona została już przyjęta. Przed potwierdzeniem nie pobiera następnych ogłoszeń. Przy konflikcie zachowaj dziennik i sprawdź, czy inny proces nie obsługuje tego samego konta.
+
+Kolejny skan rozpoczyna operator w Cmssy. Po zakończeniu poprzedniego skanu i przed uruchomieniem nowego ponownie sprawdź liczbę aktywnych ogłoszeń oraz plik SKU. Zmiana liczby lub mapowania w trakcie skanu zatrzymuje synchronizację podglądu. Nowy skan zachowuje termin oczekiwania OLX i dotychczasowe wykorzystanie limitu integracji.
+
 Polecenie przekazuje identyfikatory ofert, kategorię, stan, skrót porównawczy i rozpoznaną stałą cenę PLN. Pomija dane kontaktowe, opisy i zdjęcia. Nie wyprowadza SKU z `external_id` ani zapasu z widoczności. Zatrzymuje się przy nieznanym statusie lub przekroczeniu 250 000 surowych wierszy w przebiegu. Nie tworzy produktów, nie wznawia ogłoszeń ani nie zmienia stanów.
 
 ### Opcjonalne dopasowanie ogłoszeń do SKU

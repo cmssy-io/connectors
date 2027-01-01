@@ -47,7 +47,7 @@ const ads = [
 ];
 
 /** Synthetic Cmssy (GraphQL via SDK) and OLX on one fetch; state is shared across runs. */
-function world() {
+function world({ pauseAfterFirst = false } = {}) {
   const state = {
     work: {
       accountId,
@@ -64,28 +64,58 @@ function world() {
     olx: 0,
     offline: false,
     loseFinal: false,
+    /** Retry-After header for OLX adverts reads, or null. */
+    throttle: null,
+    ads: [...ads],
+    replays: 0,
+    rejectReplay: false,
+    rejectBeforeCommit: false,
   };
   const transport = async (url, init) => {
     if (String(url).startsWith("https://www.olx.pl/")) {
       state.olx++;
       if (state.offline) throw new OlxError("offline");
       if (String(url).endsWith("/me")) return Response.json({ data: { id: 42 } });
+      if (state.throttle) return new Response("", { status: 429, headers: { "retry-after": state.throttle } });
       const q = new URL(String(url)).searchParams;
       const from = Number(q.get("offset"));
-      return Response.json({ data: ads.slice(from, from + Number(q.get("limit"))) });
+      return Response.json({ data: state.ads.slice(from, from + Number(q.get("limit"))) });
     }
     const { query, variables } = JSON.parse(String(init.body));
     const w = state.work;
+    if (/deferDiscovery/.test(query)) {
+      state.work = { ...w, retryAt: variables.retryAt };
+      return Response.json({ data: { listing: { deferDiscovery: state.work } } });
+    }
     if (/submitDiscoveryPage/.test(query)) {
+      if (variables.pass < w.pass) {
+        state.replays++;
+        const prior = state.pages.find((page) =>
+          page.scanId === variables.scanId && page.pass === variables.pass && page.sequence === variables.sequence
+        );
+        assert.deepEqual(variables, prior);
+        if (state.rejectReplay) throw new OlxError("Conflicting page replay");
+        return Response.json({ data: { listing: { submitDiscoveryPage: w } } });
+      }
+      if (state.rejectBeforeCommit) throw new OlxError("failed before commit");
       state.pages.push(variables);
-      state.work = variables.final
+      w.sessionRemaining -= variables.offers.length;
+      if (variables.final && variables.pass === 2) {
+        const rows = (pass) => state.pages
+          .filter((page) => page.scanId === w.scanId && page.pass === pass)
+          .flatMap((page) => page.offers);
+        assert.equal(rows(2).length, variables.declaredTotal);
+        assert.deepEqual(rows(2), rows(1), "fixture expects matching passes");
+        state.work = { ...w, status: "COMPLETE", retryAt: null };
+      } else state.work = variables.final
         ? {
             ...w,
             pass: w.pass + 1,
             nextSequence: 0,
             cursor: null,
             status: "VERIFYING",
-            retryAt: new Date(Date.now() + 3600000).toISOString(),
+            // Inject a pause only for tests that need a restart between passes.
+            retryAt: pauseAfterFirst ? new Date(Date.now() + 3600000).toISOString() : null,
           }
         : { ...w, nextSequence: w.nextSequence + 1, cursor: variables.nextCursor };
       if (variables.final && state.loseFinal) throw new Error("lost");
@@ -122,7 +152,7 @@ test("mapped ads carry the SKU; several offers may share one; the rest stay null
       ["102", "SHARED"],
     ]),
   );
-  assert.equal((await w.run(map, dir)).status, "WAITING");
+  assert.equal((await w.run(map, dir)).status, "COMPLETE");
   const o = w.offers();
   assert.equal(o.get("101").sku, "SHARED");
   assert.equal(o.get("102").sku, "SHARED");
@@ -162,7 +192,7 @@ test("no map, or a blank pair, leaves every SKU null and reads no file", async (
 test("a stale host cannot resume a different host's completed pass without the map", async () => {
   const stale = tmp(),
     active = tmp();
-  const w = world();
+  const w = world({ pauseAfterFirst: true });
   w.state.offline = true;
   await assert.rejects(w.run({}, stale), /offline/);
   w.state.offline = false;
@@ -184,8 +214,8 @@ test("lost final acknowledgement resumes with the same map and journal", async (
   assert.equal(w.state.work.pass, 2);
   w.state.work.retryAt = null;
   w.state.loseFinal = false;
-  assert.equal((await w.run(map, dir)).status, "WAITING");
-  assert.equal(w.state.work.pass, 3);
+  assert.equal((await w.run(map, dir)).status, "COMPLETE");
+  assert.equal(w.state.work.pass, 2);
   assert.equal(w.state.pages.at(-2).offers[0].sku, SECRET);
 });
 
@@ -286,7 +316,7 @@ test("bad pins and partial options fail before any OLX read", async () => {
 
 test("a map that changes or vanishes between passes of one scan is blocked; a new scan may change it", async () => {
   const dir = tmp();
-  const w = world();
+  const w = world({ pauseAfterFirst: true });
   const a = mapEnv(
     dir,
     tsv([
@@ -355,4 +385,192 @@ test("a map that changes or vanishes between passes of one scan is blocked; a ne
   await w.run(changed, dir);
   assert.equal(w.offers().get("101").sku, "B-1"); // latest submission wins
   assert.ok(!/A-1|B-1/.test(stateText(dir)), "no raw SKU in the journal");
+});
+
+/** A fresh successor scan of the same account, as the server would open it. */
+const successor = (w, scanId) => {
+  w.state.work = {
+    ...w.state.work,
+    scanId,
+    pass: 1,
+    nextSequence: 0,
+    cursor: null,
+    status: "SCANNING",
+    retryAt: null,
+  };
+};
+
+test("COMPLETE scan: terminal holds send nothing; fresh successor takes a new count and map on the same journal", async () => {
+  const dir = tmp();
+  const w = world();
+  const a = mapEnv(
+    dir,
+    tsv([
+      ["101", "A-1"],
+      ["102", "A-2"],
+    ]),
+  );
+  assert.equal((await w.run(a, dir)).status, "COMPLETE");
+  assert.equal(w.state.work.pass, 2);
+  assert.equal(w.state.work.sessionRemaining, 19994);
+
+  // Holding the terminal scan: a changed count and map, or none, reads and sends nothing.
+  const reads = w.state.olx;
+  const pages = w.state.pages.length;
+  const other = mapEnv(
+    tmp(),
+    tsv([
+      ["101", "B-1"],
+      ["103", "B-3"],
+    ]),
+  );
+  for (const extra of [a, { ...other, OLX_EXPECTED_ACTIVE: "2" }, {}, { OLX_EXPECTED_ACTIVE: "2" }]) {
+    assert.deepEqual(await w.run(extra, dir), { status: "COMPLETE" });
+  }
+  assert.equal(w.state.olx, reads, "terminal hold read OLX");
+  assert.equal(w.state.pages.length, pages, "terminal hold submitted");
+
+  // Fresh successor, pass 1: new count and new authorized map, same journal directory.
+  const next = "3".repeat(24);
+  successor(w, next);
+  w.state.ads = w.state.ads.filter((ad) => ad.id !== 102);
+  const result = await w.run({ ...other, OLX_EXPECTED_ACTIVE: "2" }, dir);
+  assert.equal(result.status, "COMPLETE");
+  assert.equal(w.state.work.sessionRemaining, 19990);
+  const sent = w.state.pages.slice(pages);
+  assert.deepEqual(sent.map((page) => page.pass), [1, 1, 2, 2]);
+  for (const page of sent) {
+    assert.equal(page.scanId, next);
+    assert.equal(page.declaredTotal, 2);
+  }
+  const first = sent[0].offers;
+  assert.equal(first.find((o) => o.externalOfferId === "101").sku, "B-1");
+  assert.deepEqual(first.map((o) => o.externalOfferId), ["101", "103"]);
+  assert.equal(first.find((o) => o.externalOfferId === "103").sku, "B-3");
+  assert.ok(!/A-1|B-1|B-3/.test(stateText(dir)), "no raw SKU in the journal");
+});
+
+test("inside a live successor scan the pin and count cannot switch; the approved pair resumes", async () => {
+  const dir = tmp();
+  const w = world({ pauseAfterFirst: true });
+  const b = mapEnv(dir, tsv([["101", "B-1"]]));
+  successor(w, "3".repeat(24));
+  assert.equal((await w.run(b, dir)).status, "WAITING"); // pass 1 done, live pass 2 ahead
+  assert.equal(w.state.work.pass, 2);
+  const pages = w.state.pages.length;
+  const attempts = {
+    "other map": mapEnv(tmp(), tsv([["101", "C-1"]])),
+    "no map": {},
+    "other count": { ...b, OLX_EXPECTED_ACTIVE: "2" },
+  };
+  for (const [name, extra] of Object.entries(attempts)) {
+    w.state.work = { ...w.state.work, retryAt: null };
+    const reads = w.state.olx;
+    const error = await w.run(extra, dir).then(
+      () => assert.fail(name + " switched inside the live scan"),
+      (e) => e,
+    );
+    assert.ok(error instanceof OlxError, name);
+    assert.equal(w.state.olx, reads, name + ": OLX read");
+    assert.equal(w.state.pages.length, pages, name + ": submitted");
+  }
+  w.state.work = { ...w.state.work, retryAt: null };
+  assert.equal((await w.run(b, dir)).status, "COMPLETE");
+  assert.ok(w.state.pages.length > pages);
+  assert.equal(w.state.pages.at(-2).offers.find((o) => o.externalOfferId === "101").sku, "B-1");
+});
+
+test("provider cooldown in the journal outlives the scan: a new scan waits, then reads", async (t) => {
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const dir = tmp();
+  const w = world();
+  w.state.throttle = "120";
+  assert.equal((await w.run({}, dir)).status, "WAITING");
+  assert.equal(w.state.pages.length, 0);
+  assert.ok(w.state.olx > 0);
+
+  // Server opens a new scan with no wait; the local provider cooldown still holds.
+  successor(w, "4".repeat(24));
+  w.state.throttle = null;
+  const reads = w.state.olx;
+  const held = await w.run({}, dir);
+  assert.equal(held.status, "WAITING");
+  assert.equal(w.state.olx, reads, "cooldown ignored for the new scan");
+  assert.equal(w.state.pages.length, 0);
+  assert.equal(Date.parse(held.retryAt), clock + 120000);
+  clock += 119999;
+  assert.equal((await w.run({}, dir)).status, "WAITING");
+  assert.equal(w.state.olx, reads);
+  clock++;
+  assert.equal((await w.run({}, dir)).status, "COMPLETE");
+  assert.ok(w.state.pages.length > 0);
+  assert.ok(w.state.pages.every((p) => p.scanId === "4".repeat(24)));
+});
+
+for (const empty of [true, false]) {
+  test("lost acknowledgement of an " + (empty ? "empty" : "inactive-only") + " pass requires a matching receipt", async () => {
+    const dir = tmp();
+    const w = world();
+    const map = { ...mapEnv(dir, tsv([["101", SECRET]])), OLX_EXPECTED_ACTIVE: "0" };
+    w.state.ads = empty ? [] : ads.map((ad) => ({...ad, status: "disabled"}));
+    w.state.loseFinal = true;
+    await assert.rejects(w.run(map, dir));
+    assert.equal(w.state.work.pass, 2);
+    assert.deepEqual(w.state.pages[0].offers, []);
+    assert.equal(w.state.pages[0].sequence, 0);
+    const reads = w.state.olx;
+    w.state.work.retryAt = null;
+    w.state.loseFinal = false;
+    await assert.rejects(w.run({...map, OLX_EXPECTED_ACTIVE: "1"}, dir), OlxError);
+    assert.equal(w.state.replays, 0);
+    w.state.rejectReplay = true;
+    await assert.rejects(w.run(map, dir));
+    assert.equal(w.state.replays, 1);
+    assert.equal(w.state.olx, reads);
+    w.state.rejectReplay = false;
+    assert.equal((await w.run(map, dir)).status, "COMPLETE");
+    assert.equal(w.state.replays, 2);
+    assert.equal(w.state.pages.length, 2);
+    assert.equal(w.state.pages[1].pass, 2);
+    assert.equal(w.state.pages[1].sequence, 0);
+    assert.equal(w.state.work.pass, 2);
+    assert.ok(!stateText(dir).includes(SECRET));
+  });
+}
+
+test("failed empty submission before commit retains the prior final pass", async () => {
+  const dir = tmp();
+  const w = world({ pauseAfterFirst: true });
+  const options = { OLX_EXPECTED_ACTIVE: "0" };
+  w.state.ads = [];
+  assert.equal((await w.run(options, dir)).status, "WAITING");
+  assert.equal(w.state.work.pass, 2);
+  w.state.work.retryAt = null;
+  w.state.rejectBeforeCommit = true;
+  await assert.rejects(w.run(options, dir));
+  assert.equal(w.state.work.pass, 2);
+  assert.equal(w.state.pages.length, 1);
+  w.state.rejectBeforeCommit = false;
+  assert.equal((await w.run(options, dir)).status, "COMPLETE");
+  assert.equal(w.state.pages.length, 2);
+  assert.equal(w.state.work.pass, 2);
+  assert.equal(w.state.replays, 0);
+});
+
+test("an empty receipt never authorizes submitting active adverts from a stale host", async () => {
+  const dir = tmp();
+  const w = world();
+  const options = { OLX_EXPECTED_ACTIVE: "0" };
+  w.state.ads = [];
+  w.state.loseFinal = true;
+  await assert.rejects(w.run(options, dir));
+  w.state.loseFinal = false;
+  w.state.work.retryAt = null;
+  w.state.ads = [...ads];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(w.run(options, dir), /active count/i);
+    assert.equal(w.state.pages.length, 1);
+    assert.equal(w.state.work.pass, 2);
+  }
 });
