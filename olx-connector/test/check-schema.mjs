@@ -9,6 +9,8 @@ import {
   getVariableValues,
 } from "graphql";
 import { createCommerceApi } from "@cmssy/core/commerce";
+import { discoveryPort } from "../../channel-connector/src/discovery-wire.mjs";
+import { discoveryOffer } from "../src/discovery-offer.mjs";
 import { fixture, listing, money, since } from "../src/fixture.mjs";
 
 // Collect calls at the SDK boundary, then validate actual serialized operations
@@ -44,6 +46,47 @@ try {
 } finally {
   w.close();
 }
+const scanId = "1".repeat(24);
+const observedAt = "2026-03-01T10:00:00.000Z";
+calls.push(
+  {
+    area: "discovery",
+    name: "work",
+    input: { marketplace: "olx", account: "42" },
+  },
+  {
+    area: "discovery",
+    name: "submit",
+    input: {
+      scanId,
+      pass: 1,
+      sequence: 0,
+      cursor: null,
+      nextCursor: "example",
+      declaredTotal: 2,
+      final: false,
+      offers: [
+        discoveryOffer(
+          {
+            id: 123,
+            title: "QA",
+            category_id: 100,
+            status: "active",
+            price: {
+              value: 1,
+              currency: "PLN",
+              trade: false,
+              budget: false,
+              negotiable: false,
+            },
+          },
+          observedAt,
+        ),
+      ],
+    },
+  },
+  { area: "discovery", name: "defer", input: [scanId, observedAt] },
+);
 const names = new Set();
 for (const { area, name, input } of calls) {
   /** @type {{query:string,variables:Record<string,unknown>}[]} */
@@ -58,7 +101,11 @@ for (const { area, name, input } of calls) {
     },
   });
   await assert.rejects(
-    sdk[area][name](input),
+    area === "discovery"
+      ? discoveryPort(sdk)[name](
+          ...(name === "defer" && Array.isArray(input) ? input : [input]),
+        )
+      : sdk[area][name](input),
     "transport must return a synthetic refusal",
   );
   assert.equal(captures.length, 1);
@@ -85,6 +132,9 @@ for (const { area, name, input } of calls) {
   names.add(area + "." + name);
 }
 for (const name of [
+  "discovery.work",
+  "discovery.submit",
+  "discovery.defer",
   "listings.announceCapabilities",
   "listings.reportCategories",
   "listings.reportSchema",

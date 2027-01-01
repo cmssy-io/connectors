@@ -5,6 +5,20 @@ const MAX_ADVERTS = 20_000;
 
 export class OlxError extends Error {}
 
+export class OlxRateLimit extends OlxError {
+  constructor(retryAfter) {
+    super("OLX HTTP 429 rate limited");
+    this.retryAfter =
+      typeof retryAfter === "string" &&
+      (/^\d{1,10}$/.test(retryAfter) ||
+        /^[A-Za-z]{3}, \d\d [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(
+          retryAfter,
+        ))
+        ? retryAfter
+        : null;
+  }
+}
+
 export function identifier(value) {
   if (
     !["string", "number"].includes(typeof value) ||
@@ -109,10 +123,11 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
         response.status !== 200 &&
         !(method === "POST" && response.status === 201)
       ) {
+        if (response.status === 429)
+          throw new OlxRateLimit(response.headers.get("retry-after"));
         const message = {
           401: "authorization required",
           403: "access denied",
-          429: "rate limited",
         }[response.status];
         throw new OlxError(
           "OLX HTTP " + response.status + " " + (message ?? "read failed"),
@@ -166,7 +181,7 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
     verifySeller,
     request: async (method, path, body = undefined, beforeSend = () => {}) => {
       await verifySeller();
-      beforeSend();
+      await beforeSend();
       return get(path, method, body);
     },
     scan,
