@@ -6,6 +6,7 @@ import { readConfig } from "../../channel-connector/src/index.mjs";
 import { createSession, sessionScope } from "./session.mjs";
 import { loginServer } from "./login.mjs";
 import { OlxError } from "./olx.mjs";
+import { discoverAccount } from "./discovery.mjs";
 import { inspect } from "./connector.mjs";
 
 async function login(session, env, dir) {
@@ -79,7 +80,16 @@ export async function run(
   stateRoot = fileURLToPath(new URL("../.state/", import.meta.url)),
 ) {
   process.umask(0o077);
-  if (!["doctor", "preview", "login", "orders", "disconnect"].includes(mode))
+  if (
+    ![
+      "doctor",
+      "preview",
+      "login",
+      "orders",
+      "disconnect",
+      "discover",
+    ].includes(mode)
+  )
     throw new OlxError("Unknown OLX command");
   env = { ...env };
   const config = readConfig(env);
@@ -93,6 +103,14 @@ export async function run(
       env.OLX_VAULT_KEY
     )
       throw new OlxError("Remove OLX_ACCESS_TOKEN before using OAuth");
+    if (mode === "discover")
+      return discoverAccount(
+        config,
+        env,
+        () => env.OLX_ACCESS_TOKEN,
+        fetch,
+        stateRoot,
+      );
     return inspect(env, mode === "preview", fetch, mode === "orders");
   }
   const local = await openLocalVault(env, stateRoot);
@@ -107,6 +125,14 @@ export async function run(
         session,
         env,
         join(stateRoot, sessionScope(config, env)),
+      );
+    if (mode === "discover")
+      return await discoverAccount(
+        config,
+        env,
+        () => session.discoveryToken(),
+        fetch,
+        stateRoot,
       );
     return await inspect(
       { ...env, OLX_ACCESS_TOKEN: await session.accessToken() },

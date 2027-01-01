@@ -49,6 +49,29 @@ Zatrzymaj wszystkie procesy korzystające ze starego dziennika. Odwołaj stare u
 
 Lokalne sesje trafiają do `.state/credentials.sqlite`. Chroń katalog prawami 700 i wyklucz go z eksportu stanu. Magazyn rozdziela sesje według workspace’u, integracji, konta Cmssy, sprzedawcy, aplikacji, serwera Cmssy i adresu powrotu. Obsługiwane są wyłącznie `olx-pl` i `PRODUCTION`. Przed zmianą powiązania rozłącz starą sesję. Po zmianie autoryzuj nową. Host używający `createSession` przekazuje własny [magazyn](../credentials/) i dane klienta z menedżera sekretów. Nie przekazuj kluczy do Cmssy ani do przeglądarki.
 
+## Wznawialny podgląd istniejących ofert
+
+`npm run discover` pobiera ogłoszenia z OLX i zapisuje strony podglądu w Cmssy. Wymaga API z `listing.discoveryWork(source: ...)`. Osobne polecenie `preview` nadal służy do krótkiej kontroli bez zapisu podglądu.
+
+1. Wybierz właściwy workspace i konto sprzedaży. Nazwa marketplace to `olx`, a identyfikator sprzedawcy musi odpowiadać wynikowi `users/me`. Ustaw dane dostępowe opisane wyżej. Do samego podglądu integracji i jej kluczowi wystarczy `listings:discover`. Nie zmieniaj przypisania aktywnego konektora.
+2. Operator zaczyna skan w Cmssy po wyrażeniu zgody na odczyt. Konektor znajduje tę sesję automatycznie. Jeśli API odrzuci sprawdzenie sprzedawcy, najpierw sprawdź konfigurację konta i wersję API.
+3. Potwierdź niezależnie liczbę **aktywnych** ogłoszeń tego sprzedawcy. Ustaw ją raz jako `OLX_EXPECTED_ACTIVE` na czas skanu. Użyj dokładnej liczby, także przy pustym koncie. Jeśli nie możesz jej potwierdzić, wstrzymaj próbę. Sam koniec paginacji nie dowodzi kompletności.
+4. Uruchom `npm run discover`. Jedno wywołanie czyta do 20 stron po maksymalnie 50 pozycji. Uruchamiaj pojedynczy proces na instalację. Harmonogram i wznowienie należą do hosta.
+
+| Wynik | Co dalej |
+| --- | --- |
+| `IDLE` | Brak pracy. Sprawdź zgodę i wybrane konto. |
+| `CONTINUE` | Ponów komendę z tym samym katalogiem stanu. |
+| `WAITING` | Poczekaj do `retryAt`. Limit 20 000 przesłanych ofert odnawia się co 24 godziny. Oba przebiegi zużywają ten limit. |
+| `BLOCKED` | Sprawdź w Cmssy rozbieżności, liczbę ofert, datę ważności i ewentualne ograniczenie dostawcy. |
+| `COMPLETE` | Dwa zgodne odczyty. Przejrzyj wyniki i wyjątki przed mapowaniem produktów. |
+
+Po utracie odpowiedzi ponów komendę. Cmssy pamięta ostatnią przyjętą stronę. Lokalny dziennik w `.state/discovery` pozwala wznowić odczyt po stronach z samymi nieaktywnymi ogłoszeniami. Zmiana liczby aktywnych ofert w trakcie skanu wymaga ponownego potwierdzenia liczby i nowej sesji. Przy 50 001 aktywnych ofertach dwa odczyty wymagają co najmniej sześciu okien, czyli pięciu przerw. Jeśli ostatnia oferta wyczerpie limit, na sprawdzenie końca katalogu trzeba poczekać do kolejnego okna. Zaplanuj odpowiednią ważność zgody. Zachowaj katalog stanu również po przekroczeniu limitu OLX. Zapisany termin wznowienia chroni przed ponownym odczytem po utracie odpowiedzi.
+
+Polecenie przekazuje identyfikatory ofert, kategorię, stan, skrót porównawczy i rozpoznaną stałą cenę PLN. Pomija dane kontaktowe, opisy i zdjęcia. Nie wyprowadza SKU z `external_id` ani zapasu z widoczności. Zatrzymuje się przy nieznanym statusie lub przekroczeniu 250 000 surowych wierszy w przebiegu. Nie tworzy produktów, nie wznawia ogłoszeń ani nie zmienia stanów.
+
+**Granica testów.** Transport OLX sprawdziliśmy na danych syntetycznych. Przed pilotażem potwierdź na autoryzowanym koncie sposób liczenia aktywnych ogłoszeń, format statusów, kolejność i dostęp do głębokich stron. Przy braku potwierdzenia nie przejmuj obsługi katalogu.
+
 ## Przejęcie istniejących ogłoszeń - próba offline
 
 Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.

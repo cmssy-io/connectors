@@ -1,6 +1,6 @@
 // @ts-check
 import { createOAuth, OAuthError } from "./oauth.mjs";
-import { createOlxReader, identifier, OlxError } from "./olx.mjs";
+import { createOlxReader, identifier, OlxError, OlxRateLimit } from "./olx.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
 
 function binding(config, env) {
@@ -85,6 +85,27 @@ export function createSession({
     },
     accessToken() {
       return grant.accessToken({ refresh, verify });
+    },
+    async discoveryToken() {
+      // The vault intentionally suppresses verification diagnostics. Retain
+      // only the typed backoff signal for this read, never the token or body.
+      let throttled;
+      try {
+        return await grant.accessToken({
+          refresh,
+          verify: async (token) => {
+            try {
+              await verify(token);
+            } catch (error) {
+              if (error instanceof OlxRateLimit) throttled = error;
+              throw error;
+            }
+          },
+        });
+      } catch (error) {
+        if (throttled && error?.code === "VERIFY_FAILED") throw throttled;
+        throw error;
+      }
     },
     async disconnect() {
       pending = null;
