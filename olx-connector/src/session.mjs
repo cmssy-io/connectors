@@ -86,15 +86,16 @@ export function createSession({
     accessToken() {
       return grant.accessToken({ refresh, verify });
     },
-    async discoveryToken() {
+    async discoveryToken(checkConsent) {
       // The vault intentionally suppresses verification diagnostics. Retain
       // only the typed backoff signal for this read, never the token or body.
       let throttled;
       try {
-        return await grant.accessToken({
+        const token = await grant.accessToken({
           refresh,
           verify: async (token) => {
             try {
+              checkConsent();
               await verify(token);
             } catch (error) {
               if (error instanceof OlxRateLimit) throttled = error;
@@ -102,6 +103,29 @@ export function createSession({
             }
           },
         });
+        const { revision } = await grant.status();
+        const changed = () => {
+          throw new OAuthError(
+            "SUPERSEDED",
+            "OLX session changed during discovery",
+          );
+        };
+        // Pair this token with a revision even if a concurrent login won
+        // between the vault read and status(). Never refresh a second time.
+        if ((await grant.accessToken({ verify: () => false })) !== token)
+          changed();
+        const assertActive = async () => {
+          const current = await grant.status();
+          if (
+            current.state !== "ACTIVE" ||
+            current.revision !== revision ||
+            current.expiresAt <= now()
+          )
+            changed();
+          checkConsent();
+        };
+        await assertActive();
+        return { token, assertActive };
       } catch (error) {
         if (throttled && error?.code === "VERIFY_FAILED") throw throttled;
         throw error;

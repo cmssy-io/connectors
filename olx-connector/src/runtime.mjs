@@ -130,7 +130,7 @@ export async function run(
       return await discoverAccount(
         config,
         env,
-        () => session.discoveryToken(),
+        (checkConsent) => session.discoveryToken(checkConsent),
         fetch,
         stateRoot,
       );

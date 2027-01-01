@@ -391,3 +391,10 @@ test("failed defer preserves the seller cooldown locally, including delays beyon
   });
   assert.equal(calls, 1);
 });
+
+test("stale server work after an acknowledgement cannot replay the prior sequence", async () => {
+  const s = shop();
+  await assert.rejects(s.run({ maxPages: 2 }), /discovery state/);
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.calls.length, 2);
+});

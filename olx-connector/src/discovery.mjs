@@ -129,7 +129,7 @@ export async function discover({
   let scan = null;
   let offset = 0;
   let anchor = null;
-  let advanced = false;
+  let acknowledged = null;
   for (let reads = 0; reads < maxPages; reads++) {
     const work = await port.work(source);
     if (scan !== null && work !== null) requireValid(scan === work?.scanId);
@@ -143,6 +143,15 @@ export async function discover({
     )
       return { status: "WAITING", retryAt: cooldown };
     if (stop) return stop;
+    if (acknowledged) {
+      requireValid(
+        work.pass > acknowledged.pass ||
+          (work.pass === acknowledged.pass &&
+            (work.nextSequence > acknowledged.nextSequence ||
+              (work.nextSequence === acknowledged.nextSequence &&
+                work.cursor === acknowledged.cursor))),
+      );
+    }
     scan = work.scanId;
     const start = resume(work, source, expectedActive);
     const position = digest([
@@ -226,7 +235,7 @@ export async function discover({
         offset,
         check: digest([anchor, offset]),
       });
-      if (!journal && !advanced && reads + 1 === maxPages)
+      if (!journal && !acknowledged && reads + 1 === maxPages)
         throw new OlxError(
           "Provide a discovery journal to resume inactive pages",
         );
@@ -245,7 +254,7 @@ export async function discover({
       declaredTotal: expectedActive,
       offers,
     });
-    advanced = true;
+    acknowledged = saved;
     requireValid(saved?.scanId === scan);
     const result = check(saved, accountId, now());
     if (result) return result;
@@ -302,13 +311,18 @@ export async function discoverAccount(
       reader: {
         identity: () => ({ marketplace: "olx", namespace: "adverts", account }),
         async request(method, path, body, beforeSend) {
+          const grant = await accessToken(beforeSend);
+          const guard =
+            typeof grant === "string" ? beforeSend : grant.assertActive;
           const reader = createOlxReader({
-            token: await accessToken(),
+            token: typeof grant === "string" ? grant : grant.token,
             sellerId: account,
             transport,
           });
           beforeSend();
-          return reader.request(method, path, body, beforeSend);
+          const response = await reader.request(method, path, body, guard);
+          await guard();
+          return response;
         },
       },
     });

@@ -588,95 +588,115 @@ test("discover CLI resumes an inactive run from disk and sends no OLX data befor
   assert.equal(submits, 1);
 });
 
-for (const limited of [false, true])
-  test(
-    "OAuth discovery " +
-      (limited ? "defers throttled verification" : "stops after disconnect"),
-    async (t) => {
-      const { env, root } = await expiredSession(t);
-      const input = { ...env, OLX_EXPECTED_ACTIVE: "2" };
-      let consent = false,
-        verified = 0,
-        grants = 0,
-        ads = 0,
-        deferred = 0;
-      let work = {
-        scanId: "f".repeat(24),
-        accountId,
-        pass: 1,
-        nextSequence: 0,
-        cursor: null,
-        status: "SCANNING",
-        sessionRemaining: 20000,
-        retryAt: null,
-        consentExpiresAt: new Date(Date.now() + 86400000).toISOString(),
-      };
-      t.mock.method(globalThis, "fetch", async (url, init) => {
-        const u = new URL(url);
-        if (u.origin === "https://cmssy.invalid") {
-          const { query, variables } = JSON.parse(init.body);
-          if (query.includes("discoveryWork"))
-            return Response.json({
-              data: { listing: { discoveryWork: consent ? work : null } },
-            });
-          if (query.includes("deferDiscovery")) {
-            deferred++;
-            const delay = Date.parse(variables.retryAt) - Date.now();
-            assert.ok(delay >= 110000 && delay <= 120000);
-            work = { ...work, retryAt: variables.retryAt };
-            return Response.json({
-              data: { listing: { deferDiscovery: work } },
-            });
-          }
-          assert.match(query, /submitDiscoveryPage/);
-          work = {
-            ...work,
-            nextSequence: 1,
-            cursor: variables.nextCursor,
-            sessionRemaining: 19999,
-          };
-          await run(env, "disconnect", root);
+for (const event of [
+  "disconnect after page",
+  "throttle",
+  "disconnect at profile",
+  "disconnect at adverts",
+  "expiry at refresh",
+])
+  test("OAuth discovery " + event, async (t) => {
+    const { env, root } = await expiredSession(t);
+    const input = { ...env, OLX_EXPECTED_ACTIVE: "2" };
+    const limited = event === "throttle";
+    let clock = Date.now(),
+      submissions = 0;
+    t.mock.method(Date, "now", () => clock);
+    let consent = false,
+      verified = 0,
+      grants = 0,
+      ads = 0,
+      deferred = 0;
+    let work = {
+      scanId: "f".repeat(24),
+      accountId,
+      pass: 1,
+      nextSequence: 0,
+      cursor: null,
+      status: "SCANNING",
+      sessionRemaining: 20000,
+      retryAt: null,
+      consentExpiresAt: new Date(Date.now() + 60000).toISOString(),
+    };
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      const u = new URL(url);
+      if (u.origin === "https://cmssy.invalid") {
+        const { query, variables } = JSON.parse(init.body);
+        if (query.includes("discoveryWork"))
           return Response.json({
-            data: { listing: { submitDiscoveryPage: work } },
+            data: { listing: { discoveryWork: consent ? work : null } },
+          });
+        if (query.includes("deferDiscovery")) {
+          deferred++;
+          const delay = Date.parse(variables.retryAt) - Date.now();
+          assert.ok(delay >= 110000 && delay <= 120000);
+          work = { ...work, retryAt: variables.retryAt };
+          return Response.json({
+            data: { listing: { deferDiscovery: work } },
           });
         }
-        if (String(url) === TOKEN_URL) {
-          grants++;
-          return Response.json({
-            access_token: "access-example",
-            refresh_token: "refresh-example",
-            token_type: "bearer",
-            expires_in: 3600,
-          });
-        }
-        assert.equal(init.method, "GET");
-        if (u.pathname.endsWith("/me")) {
-          verified++;
-          if (limited)
-            return new Response("sensitive", {
-              status: 429,
-              headers: { "retry-after": "120" },
-            });
-          return Response.json({ data: { id: 42 } });
-        }
-        ads++;
+        assert.match(query, /submitDiscoveryPage/);
+        submissions++;
+        work = {
+          ...work,
+          nextSequence: 1,
+          cursor: variables.nextCursor,
+          sessionRemaining: 19999,
+        };
+        await run(env, "disconnect", root);
         return Response.json({
-          data: [{ id: ads, title: "Cover", status: "active" }],
+          data: { listing: { submitDiscoveryPage: work } },
         });
-      });
-      assert.equal((await run(input, "discover", root)).status, "IDLE");
-      assert.equal(grants + ads + verified, 0);
-      consent = true;
-      if (limited) {
-        assert.equal((await run(input, "discover", root)).status, "WAITING");
-        assert.equal((await run(input, "discover", root)).status, "WAITING");
-        assert.deepEqual([deferred, verified, ads], [1, 1, 0]);
-      } else {
-        await assert.rejects(run(input, "discover", root), {
-          code: "NOT_CONNECTED",
-        });
-        assert.equal(ads, 1);
       }
-      assert.equal(grants, 1);
-    },
-  );
+      if (String(url) === TOKEN_URL) {
+        grants++;
+        if (event === "expiry at refresh") clock += 61000;
+        return Response.json({
+          access_token: "access-example",
+          refresh_token: "refresh-example",
+          token_type: "bearer",
+          expires_in: 3600,
+        });
+      }
+      assert.equal(init.method, "GET");
+      if (u.pathname.endsWith("/me")) {
+        verified++;
+        if (event === "disconnect at profile" && verified === 2)
+          await run(env, "disconnect", root);
+        if (limited)
+          return new Response("sensitive", {
+            status: 429,
+            headers: { "retry-after": "120" },
+          });
+        return Response.json({ data: { id: 42 } });
+      }
+      ads++;
+      if (event === "disconnect at adverts") await run(env, "disconnect", root);
+      return Response.json({
+        data: [{ id: ads, title: "Cover", status: "active" }],
+      });
+    });
+    assert.equal((await run(input, "discover", root)).status, "IDLE");
+    assert.equal(grants + ads + verified, 0);
+    consent = true;
+    if (limited) {
+      assert.equal((await run(input, "discover", root)).status, "WAITING");
+      assert.equal((await run(input, "discover", root)).status, "WAITING");
+      assert.deepEqual([deferred, verified, ads], [1, 1, 0]);
+    } else if (event === "expiry at refresh") {
+      await assert.rejects(run(input, "discover", root));
+      assert.deepEqual([verified, ads, submissions], [0, 0, 0]);
+    } else if (event.startsWith("disconnect at")) {
+      await assert.rejects(run(input, "discover", root), {
+        code: "SUPERSEDED",
+      });
+      assert.equal(ads, event === "disconnect at adverts" ? 1 : 0);
+      assert.equal(submissions, 0);
+    } else {
+      await assert.rejects(run(input, "discover", root), {
+        code: "NOT_CONNECTED",
+      });
+      assert.equal(ads, 1);
+    }
+    assert.equal(grants, 1);
+  });

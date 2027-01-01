@@ -181,7 +181,7 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
     verifySeller,
     request: async (method, path, body = undefined, beforeSend = () => {}) => {
       await verifySeller();
-      beforeSend();
+      await beforeSend();
       return get(path, method, body);
     },
     scan,
