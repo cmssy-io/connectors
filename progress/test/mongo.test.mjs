@@ -37,15 +37,18 @@ describe("mongodb storage", () => {
     await openMongoProgressStore({ client, dbName });
     const db = client.db(dbName);
     const names = (await db.listCollections({}, { nameOnly: true }).toArray()).map((entry) => entry.name).sort();
-    assert.deepEqual(names, ["progress_heads", "progress_lease_intents", "progress_leases", "progress_mappings", "progress_meta", "progress_receipts"], "The store must own exactly these collections; a new one needs its own validator and a snapshot decision (leases are left out of the snapshot on purpose).");
+    assert.deepEqual(names, ["progress_heads", "progress_lease_intents", "progress_leases", "progress_mappings", "progress_meta", "progress_receipts", "progress_transfers"], "The store must own exactly these collections; a new one needs its own validator and a snapshot decision (leases are left out of the snapshot on purpose).");
     const valid = {
       progress_meta: { _id: "store", version: 1, origin: "FRESH", restoreId: null, snapshotDigest: null },
       progress_heads: head,
+      progress_transfers: { _id: "seller", nonce: "b".repeat(32), binding: fingerprint, peer: "account" },
       progress_receipts: receipt,
       progress_mappings: { _id: new ObjectId(), k, localId: "sku-1", remoteId: "offer-1" },
     };
     const refused = [
       ["progress_meta", { ...valid.progress_meta, connectionString: "x" }],
+      ["progress_transfers", { ...valid.progress_transfers, binding: "raw destination" }],
+      ["progress_transfers", { ...valid.progress_transfers, credentials: "unused" }],
       ["progress_heads", { ...head, accessToken: "x" }],
       ["progress_heads", { ...head, cursor: "evt 1" }],
       ["progress_heads", { ...head, scope: { ...scope, environment: "STAGING" } }],

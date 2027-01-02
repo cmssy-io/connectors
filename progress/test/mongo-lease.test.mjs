@@ -60,7 +60,7 @@ test("the database refuses lease documents outside the whitelist, whoever writes
   const store = await fresh();
   const db = dbOf(store);
   const list = (await db.listCollections({}, { nameOnly: true }).toArray()).map((entry) => entry.name).sort();
-  assert.deepEqual(list, ["progress_heads", "progress_lease_intents", "progress_leases", "progress_mappings", "progress_meta", "progress_receipts"]);
+  assert.deepEqual(list, ["progress_heads", "progress_lease_intents", "progress_leases", "progress_mappings", "progress_meta", "progress_receipts", "progress_transfers"]);
   const lease = { _id: KEY, resource: RESOURCE, epoch: "c".repeat(32), generation: 1, owner: "w-1", expiresAt: new Date(), writes: Long.fromNumber(0) };
   const entry = { _id: new ObjectId(), k: JSON.stringify(Object.values(SCOPE)), operationId: "op-1", r: KEY, generation: 1 };
   const refused = [

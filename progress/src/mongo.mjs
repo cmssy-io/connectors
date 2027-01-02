@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   BLOCK_REASONS,
   ENVIRONMENTS,
@@ -8,6 +8,8 @@ import {
   PATTERNS,
   ProgressError,
   accountExportOf,
+  accountKey,
+  sellerKey,
   blockOf,
   checkLease,
   claimOf,
@@ -46,7 +48,9 @@ const bare = { projection: { _id: 0, k: 0 } };
 const str = (pattern) => ({ bsonType: "string", pattern: pattern.source });
 const pin = (values) => ({ enum: values });
 const orNull = (schema) => ({ anyOf: [{ bsonType: "null" }, schema] });
-const obj = (properties) => ({ bsonType: "object", additionalProperties: false, required: Object.keys(properties), properties });
+const obj = (properties, optional = {}) => ({
+  bsonType: "object", additionalProperties: false, required: Object.keys(properties), properties: { ...properties, ...optional },
+});
 const int = { bsonType: "int", minimum: 0, maximum: MAX_INT };
 const safeString = pattern => ({ ...str(pattern), pattern: "^(?!(?i:ci_|cs_|gh[pousr]_|github_pat_|sk-|eyJ[A-Za-z0-9_-]+[.]))" + pattern.source.slice(1) });
 const id = safeString(PATTERNS.id);
@@ -75,7 +79,7 @@ export const MONGO_SCHEMAS = {
     pending: int,
     cursor: orNull(safeString(PATTERNS.cursor)),
     cycle: orNull(obj({ digest, offset: int, total: int })),
-  }),
+  }, { transferred: pin([true]) }),
   progress_receipts: obj({
     _id: rowId,
     k: key,
@@ -98,6 +102,13 @@ export const MONGO_SCHEMAS = {
     expiresAt: orNull({ bsonType: "date" }),
     writes: { bsonType: "long", minimum: 0 },
   }),
+  // Database-local admission records are never copied into a restored destination.
+  progress_transfers: {
+    oneOf: [
+      obj({ _id: key, nonce: generation, binding: pin([null]), peer: pin([null]) }),
+      obj({ _id: key, nonce: generation, binding: digest, peer: key }),
+    ],
+  },
   progress_lease_intents: obj({ _id: rowId, k: key, operationId: id, r: key, generation: int }),
 };
 
@@ -130,25 +141,85 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
       return db.command({ collMod: name, ...rules });
     });
   }
-  const [meta, heads, receipts, mappings, leases, intents] = Object.keys(MONGO_SCHEMAS).map((name) => db.collection(name));
+  const [meta, heads, receipts, mappings, leases, transfers, intents] = Object.keys(MONGO_SCHEMAS).map((name) => db.collection(name));
   await receipts.createIndex({ k: 1, operationId: 1 }, { unique: true });
   await receipts.createIndex({ k: 1, status: 1, operationId: 1 });
   await mappings.createIndex({ k: 1, localId: 1 }, { unique: true });
   await mappings.createIndex({ k: 1, remoteId: 1 }, { unique: true });
   await intents.createIndex({ k: 1, operationId: 1 }, { unique: true });
   await intents.createIndex({ r: 1, generation: 1 });
+  await transfers.createIndex({ peer: 1 }, { unique: true, partialFilterExpression: { peer: { $type: "string" } } });
 
-  const tx = (work) => client.withSession((session) => session.withTransaction(() => work(session), TXN));
+  class FirstAdmissionRace extends Error {}
+  async function tx(work) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await client.withSession(session => session.withTransaction(() => work(session), TXN));
+      } catch (error) {
+        if (!(error instanceof FirstAdmissionRace) || attempt === 2) throw error;
+      }
+    }
+  }
 
-  if (requireLease) {
-    await receipts.createIndex({ status: 1, k: 1, operationId: 1 }, { partialFilterExpression: { status: "PENDING" } });
-    const missing = await tx(session => receipts.aggregate([
-      { $match: { status: "PENDING" } },
+  // A read alone cannot conflict with a concurrent cutover under snapshot isolation.
+  // New streams and leases touch this record. Existing writers already touch their heads and leases.
+  async function admit(session, key, binding = null, peer = null) {
+    let previous;
+    try {
+      previous = await transfers.findOneAndUpdate(
+        { _id: key },
+        { $set: { nonce: newRestoreId(), binding, peer } },
+        { session, upsert: true, returnDocument: "before" },
+      );
+    } catch (error) {
+      if (error.code === DUPLICATE_KEY && error.keyPattern?.peer)
+        fail("TRANSFER_CONFLICT", "account or seller already transferred");
+      if (error.code === DUPLICATE_KEY) throw new FirstAdmissionRace();
+      throw error;
+    }
+    if (!binding && await transfers.findOne({ peer: { $eq: key, $type: "string" } }, { session }))
+      fail("TRANSFER_CONFLICT", "incomplete transfer record");
+    if (previous && previous.binding !== null && (previous.binding !== binding || previous.peer !== peer))
+      fail("TRANSFER_CONFLICT", "source reserved for another transfer");
+    return previous?.binding != null;
+  }
+
+  async function sealTransfer(session, selection, snapshotDigest) {
+    const { request } = selection;
+    const seller = sellerKey(request), account = accountKey(request);
+    const binding = createHash("sha256")
+      .update(JSON.stringify([seller, account, request.restoreId, request.destination, snapshotDigest]))
+      .digest("hex");
+    const replay = await admit(session, seller, binding, account);
+    if (await admit(session, account, binding, seller) !== replay)
+      fail("TRANSFER_CONFLICT", "incomplete transfer record");
+    const partitions = await readHeads(session, selection);
+    for (const head of partitions.values())
+      if (Boolean(head.transferred) !== replay) fail("TRANSFER_CONFLICT", "inconsistent transfer state");
+    if (replay) return;
+    // Force a write conflict with a writer that started before the export, including a lease
+    // holder whose transaction outlives its lease. Do this once, off the per-operation path.
+    await heads.updateMany({ _id: { $in: [...partitions.keys()] } }, { $set: { transferred: true } }, { session });
+    await leases.updateMany(
+      { _id: selection.seller, owner: { $ne: null } },
+      { $set: { owner: null, expiresAt: null } },
+      { session },
+    );
+  }
+
+  async function requireAttribution(session, filter = {}) {
+    const missing = await receipts.aggregate([
+      { $match: { status: "PENDING", ...filter } },
       joinOperation(intents.collectionName),
       { $match: { "matching.0": { $exists: false } } },
       { $limit: 1 },
-    ], { session }).toArray());
+    ], { session }).toArray();
     if (missing.length) fail("INTENT_CONFLICT", "reconcile pending operations without a resource offline before starting a managed worker");
+  }
+
+  if (requireLease) {
+    await receipts.createIndex({ status: 1, k: 1, operationId: 1 }, { partialFilterExpression: { status: "PENDING" } });
+    await tx(requireAttribution);
   }
 
   // A refused fence is told apart only after the fact: gone to another generation, or merely expired.
@@ -169,6 +240,7 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     const current = await heads.findOne({ _id: key }, { session });
     const stored = await meta.findOne({ _id: "store" }, { session });
     if (current) {
+      if (create && current.transferred) fail("TRANSFER_CONFLICT", "account has been transferred");
       if (!stored || current.restoreId !== stored.restoreId) fail("STORE_INVALID", "restore generation mismatch");
       if (scopeOf(current.scope).key !== key) fail("STORE_INVALID", "the stored scope differs from its partition key");
       const count = await receipts.countDocuments({ k: key, status: "PENDING" }, { session });
@@ -180,6 +252,7 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     if (!stored && await heads.findOne({}, { session, projection: { _id: 1 } })) fail("STORE_INVALID", "missing store metadata");
     const head = { _id: key, ...newHead(scope, stored?.origin ?? "FRESH", stored?.restoreId ?? null) };
     if (create) {
+      await admit(session, accountKey(scope));
       if (!stored) await meta.insertOne({ _id: "store", version: 1, origin: "FRESH", snapshotDigest: null, restoreId: null }, { session });
       await heads.insertOne(head, { session });
     }
@@ -210,6 +283,12 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     const change = (work) => {
       if (!guard) unfenced();
       return write(target, async (session, current) => {
+        const keys = [accountKey(target.scope)];
+        if (guard) keys.push(sellerKey(guard.resource));
+        // Name the partial index predicate explicitly so a write never scans unrelated accounts.
+        if (await transfers.findOne({
+          $or: [{ _id: { $in: keys }, binding: { $ne: null } }, { peer: { $in: keys, $type: "string" } }],
+        }, { session, projection: { _id: 1 } })) fail("TRANSFER_CONFLICT", "source has been transferred");
         if (guard) await hold(session, guard);
         return work(session, current);
       });
@@ -317,9 +396,19 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     if (await leases.findOne({ _id: seller, ...LIVE }, options))
       fail("LEASE_HELD", "stop seller workers before transfer");
     const keys = [...expected.keys()];
+    await requireAttribution(session, { k: { $in: keys } });
     const shared = [seller, unattributedKey(request.environment)];
-    if (await intents.findOne({ r: { $in: shared }, k: { $nin: keys } }, options) ||
-        await intents.findOne({ k: { $in: keys }, r: { $nin: shared } }, options))
+    const unresolved = await intents.aggregate([
+      { $match: { $or: [
+        { r: { $in: shared }, k: { $nin: keys } },
+        { k: { $in: keys }, r: { $nin: shared } },
+      ] } },
+      joinOperation(receipts.collectionName, { status: { $in: OUTCOMES } }),
+      { $match: { "matching.0": { $exists: false } } },
+      { $project: { _id: 1 } },
+      { $limit: 1 },
+    ], { session }).toArray();
+    if (unresolved.length)
       fail("INTENT_CONFLICT", "reconcile unresolved effects before transfer");
   }
 
@@ -368,7 +457,7 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     async claim(input) {
       const { resource, key, owner, ttlMs } = claimOf(input);
       // The document outlives release and expiry, so the generation only ever counts up.
-      const take = (filter, upsert) => leases.findOneAndUpdate(
+      const take = (session, filter, upsert) => leases.findOneAndUpdate(
         filter,
         [{ $set: {
           resource: { $literal: resource },
@@ -378,12 +467,14 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
           expiresAt: { $add: ["$$NOW", ttlMs] },
           writes: { $ifNull: ["$writes", { $toLong: 0 }] },
         } }],
-        { upsert, returnDocument: "after", ...DURABLE },
+        { upsert, returnDocument: "after", session },
       );
       try {
-        // Each step is one atomic statement: take a released or expired lease, else create the first one.
-        // The create matches no stored lease (generations start at 1), so it collides on _id with a live one.
-        return toFence(await take({ _id: key, $expr: { $not: [LIVE.$expr] } }, false) ?? await take({ _id: key, generation: 0 }, true));
+        return await tx(async session => {
+          await admit(session, sellerKey(resource));
+          const expired = await take(session, { _id: key, $expr: { $not: [LIVE.$expr] } }, false);
+          return toFence(expired ?? await take(session, { _id: key, generation: 0 }, true));
+        });
       } catch (error) {
         if (error.code === DUPLICATE_KEY) fail("LEASE_HELD", "the resource is leased until it is released or expires");
         if (error.code === DOCUMENT_INVALID) fail("LEASE_LIMIT", "lease generations exhausted");
@@ -393,8 +484,11 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     async renew(input, ttlMs) {
       const fence = fenceOf(input);
       const ttl = ttlOf(ttlMs);
-      const lease = await leases.findOneAndUpdate({ ...holder(fence), ...LIVE }, [{ $set: { expiresAt: { $add: ["$$NOW", ttl] } } }], { returnDocument: "after", ...DURABLE });
-      return lease ? toFence(lease) : refuse(fence);
+      return tx(async session => {
+        await admit(session, sellerKey(fence.resource));
+        const lease = await leases.findOneAndUpdate({ ...holder(fence), ...LIVE }, [{ $set: { expiresAt: { $add: ["$$NOW", ttl] } } }], { returnDocument: "after", session });
+        return lease ? toFence(lease) : refuse(fence, session);
+      });
     },
     async release(input) {
       const fence = fenceOf(input);
@@ -437,7 +531,7 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
       const result = await snapshot(selection);
       await check("RELEASE");
       // A blocked writer can still settle an outstanding intent.
-      await tx(session => readHeads(session, selection));
+      await tx(session => sealTransfer(session, selection, result.digest));
       return result;
     },
     async restore(snapshot) {

@@ -71,7 +71,7 @@ const ACCOUNT = { workspaceId: id, integrationId: id, environment: oneOf(ENVIRON
 const SCOPE = { ...ACCOUNT, stream: id };
 const STREAM = { stream: id, expectedRevision: int };
 const SELLER = { marketplace: id, environment: oneOf(ENVIRONMENTS), sellerId: id };
-const EXPORT = { ...ACCOUNT, ...SELLER, restoreId: nullable(generation), streams: listOf(shape(STREAM), Infinity) };
+const EXPORT = { ...ACCOUNT, ...SELLER, destination: digest, restoreId: nullable(generation), streams: listOf(shape(STREAM), Infinity) };
 const INTENT = { restoreId: restoreGuard, expectedRevision: optional(int), operationId: id, fingerprint: digest, kind };
 const COMMIT = {
   restoreId: restoreGuard,
@@ -129,6 +129,8 @@ const keyOf = (scope) => JSON.stringify(Object.values(scope));
 const ordered = (rows, field) =>
   [...rows].sort((a, b) => (field(a) < field(b) ? -1 : field(a) > field(b) ? 1 : 0));
 
+export const sellerKey = resource => keyOf(pick(resource, SELLER));
+export const accountKey = scope => keyOf(pick(scope, ACCOUNT));
 // A restored intent has lost its resource, so it stands for every resource of its environment.
 export const unattributedKey = (environment) => JSON.stringify([environment]);
 const resourceOf = (input) => {
