@@ -4,25 +4,13 @@ import { openJournal } from "../../channel-connector/src/journal.mjs";
 import { createCommerceApi } from "@cmssy/core/commerce";
 import { discoveryPort } from "../../channel-connector/src/discovery-wire.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
-import { OlxError, OlxRateLimit, identifier, createOlxReader } from "./olx.mjs";
+import { OlxError, OlxRateLimit, identifier, createOlxReader, isInactive } from "./olx.mjs";
 import { readSkuMap } from "./discovery-sku.mjs";
 import { discoveryOffer } from "./discovery-offer.mjs";
 
 const MAX_ROWS = 250_000;
 const PAGE_SIZE = 50;
 const ID = /^[0-9a-f]{24}$/;
-const INACTIVE = new Set([
-  "new",
-  "limited",
-  "removed_by_user",
-  "outdated",
-  "unconfirmed",
-  "unpaid",
-  "moderated",
-  "blocked",
-  "disabled",
-  "removed_by_moderator",
-]);
 
 function requireValid(value) {
   if (!value) throw new OlxError("Invalid discovery state");
@@ -277,7 +265,7 @@ export async function discover({
       const id = identifier(row?.id);
       if (ids.has(id)) throw new OlxError("Duplicate OLX advert on page");
       ids.add(id);
-      if (INACTIVE.has(row.status)) continue;
+      if (isInactive(row.status)) continue;
       if (row.status !== "active") throw new OlxError("Unknown OLX status");
       // Empty receipts do not identify a SKU mapping. Never emit offers
       // under a zero count, even if another host completed the empty pass.

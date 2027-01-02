@@ -3,6 +3,20 @@ const API = "https://www.olx.pl/api/partner/";
 const PAGE_SIZE = 50;
 const MAX_ADVERTS = 20_000;
 
+const INACTIVE = new Set([
+  "new",
+  "limited",
+  "removed_by_user",
+  "outdated",
+  "unconfirmed",
+  "unpaid",
+  "moderated",
+  "blocked",
+  "disabled",
+  "removed_by_moderator",
+]);
+export const isInactive = (status) => INACTIVE.has(status);
+
 export class OlxError extends Error {}
 
 export class OlxRateLimit extends OlxError {
@@ -86,7 +100,7 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
 
   async function get(path, method = "GET", body = undefined) {
     if (
-      !/^(users\/me|adverts(?:\/[1-9]\d*(?:\/commands)?)?|orders\/[a-f0-9-]+|status\/(?:orders|adverts))(?:\?[^#]*)?$/.test(
+      !/^(users\/me|delivery\/settings|adverts(?:\/[1-9]\d*(?:\/commands)?)?|orders\/[a-f0-9-]+|status\/(?:orders|adverts))(?:\?[^#]*)?$/.test(
         path,
       )
     )

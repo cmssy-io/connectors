@@ -119,6 +119,35 @@ Przed przełączeniem rozlicz wszystkie niepewne zapisy. Odczytaj decyzje operat
 
 Przykład z transportem offline znajdziesz w [teście przejęcia](test/handoff.test.mjs).
 
+### Podgląd Przesyłek dla grupy przejętych ogłoszeń
+
+W pilocie wybierz raz przewoźników i rozmiar dla grupy. Host przekazuje powiązania zatwierdzone przez `attachExisting` i pomiary zapakowanego towaru. Przykład używa jednej pozycji i sztucznego identyfikatora paczki.
+
+```js
+const preview = await pilot.previewDelivery({
+  assignmentRevision: target.assignmentRevision,
+  packageIds: ["small"],
+  priceUnit: "grosz",
+  parcels: [{
+    externalOfferId: target.externalOfferId,
+    approval: approvedRow.approval, // wartość użyta do attachExisting
+    weight: 400,
+    dimension: { x: 50, y: 400, z: 200 },
+  }],
+});
+let result;
+do {
+  result = await preview.nextPage();
+  console.log(result.checked, result.total);
+} while (!result.done);
+console.log(result.counts);
+```
+
+- Identyfikatory opcji pochodzą z [ustawień dostawy OLX](https://developer.olx.pl/api/doc?_locale=en) (`GET delivery/settings`, pola `shipping[].parcel_options[].id`). Wybierz opcje o jednakowej etykiecie rozmiaru. Podaj masę i trzy wymiary w jednostkach i osiach dostawcy. Pilot przyjmuje granice PLN w groszach włącznie. Przed zastosowaniem potwierdź jednostki i dostępność na koncie.
+- Jedna grupa może obejmować do 250 000 ogłoszeń. Konektor czyta katalog po 50 wierszy, łącznie z ogłoszeniami spoza grupy. Obowiązuje limit 250 000 odczytanych wierszy. Każda strona sprawdza sprzedawcę i przypisanie. Host może wstrzymać pobieranie między stronami. Po `OlxRateLimit` odczekaj zgodnie z `retryAfter` (sekundy lub data HTTP). Jeśli go brakuje, zastosuj narastające opóźnienie z limitem prób. Przy błędzie startu ponów `previewDelivery`. Przy błędzie strony ponów `nextPage()` na tym samym obiekcie. Równoczesne wywołania tej metody współdzielą jedno żądanie. Po innym błędzie lub restarcie zacznij podgląd od początku.
+- Wynik końcowy zawiera pozycje w kolejności wejściowej, liczniki i nieznany koszt (`costMinor: null`). Licznik `checked` obejmuje odnalezione ogłoszenia. `MATCH` wymaga jawnego `delivery_change_allowed: true` i oznacza zgodność kategorii, ceny i pomiarów ze wszystkimi wybranymi opcjami. `ALREADY_ENABLED` obejmuje też włączone Przesyłki z ilością zero. `CHANGE_BLOCKED` oznacza odmowę zmiany przez OLX. Brak jednoznacznego sygnału, nieznany status lub różnica względem zatwierdzonego skrótu treści prowadzi do `REVIEW`. Skrót zachowuje kolejność kluczy w zagnieżdżonych danych, tak samo jak przy przejęciu. `NOT_FOUND` wymaga sprawdzenia zakresu i kolejności stron. Podgląd odzwierciedla moment odczytu każdej strony. Nie gwarantuje spójnej migawki, dostępnego zapasu, zgody na zapis ani bezpłatnej usługi. Nie włącza Przesyłek.
+- [Przykłady z symulatorem OLX](test/delivery.test.mjs) obejmują zmianę sprzedawcy, przypisania, warunków oraz ponowienie po ograniczeniu tempa.
+
 ### Symulacja operacji masowych
 
 Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.
