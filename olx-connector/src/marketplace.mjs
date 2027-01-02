@@ -1,5 +1,6 @@
 // @ts-check
 import { digest } from "../../channel-connector/src/config.mjs";
+import { hasPendingWrite, pendingAdverts } from "./handoff.mjs";
 import { OlxError, identifier } from "./olx.mjs";
 import {
   createBody,
@@ -17,6 +18,7 @@ export function createMarketplace({
   profile,
   available,
   allowIncrease,
+  assigned,
   reconciled,
   clock = () => new Date(),
 }) {
@@ -26,8 +28,13 @@ export function createMarketplace({
   const get = (path) => partner.request("GET", path);
   const detail = async (id) => (await get("adverts/" + identifier(id)))?.data;
 
-  async function offer(id) {
+  async function offer(id, { feed = false } = {}) {
     const link = binding(id);
+    if (
+      link?.approval &&
+      !(await assigned(link.assignmentRevision, { allowRetired: feed }))
+    )
+      return null;
     return link ? readManaged(await detail(id), link) : null;
   }
 
@@ -35,6 +42,10 @@ export function createMarketplace({
   async function result(key, { action = undefined } = {}) {
     const entry = journal.get("write:" + key);
     if (!entry || (action && digest(action) !== entry.sent)) return null;
+    if (entry.link.approval) {
+      if (journal.get(key)?.outcome === "REJECTED") return null;
+      await assigned(entry.link.assignmentRevision);
+    }
     if (entry.result) return entry.result;
     let { link } = entry;
     if (!link.id) {
@@ -56,7 +67,9 @@ export function createMarketplace({
     const previous = binding(link.id);
     if (
       previous &&
-      (previous.externalId !== link.externalId || previous.sku !== link.sku)
+      (previous.approval !== link.approval ||
+        previous.externalId !== link.externalId ||
+        previous.sku !== link.sku)
     )
       return null;
     const row = await detail(link.id);
@@ -69,12 +82,16 @@ export function createMarketplace({
     )
       return null;
     const receipt = { namespace: identity.namespace, externalOfferId: link.id };
+    if (link.approval && binding(link.id)?.approval !== link.approval)
+      return null;
     journal.put(linkKey(link.id), link);
     journal.put("write:" + key, { ...entry, link, result: receipt });
+    if (link.approval) pendingAdverts(journal).delete(link.id);
     return receipt;
   }
 
-  async function dispatch(key, action, { deadlineMs = Infinity } = {}) {
+  async function dispatch(key, action, options = {}) {
+    const { deadlineMs = Infinity, listingId, assignmentRevision } = options;
     const sent = digest(action);
     const known = journal.get("write:" + key);
     if (known) {
@@ -83,7 +100,7 @@ export function createMarketplace({
       if (!receipt) throw new OlxError("OLX write pending review");
       return receipt;
     }
-    let link, plan, preservedQuantity;
+    let link, plan, preservedQuantity, before;
     if (action.type === "CREATE") {
       const externalId = digest([identity, profile.scope, key]).slice(0, 32);
       const body = createBody(
@@ -101,7 +118,44 @@ export function createMarketplace({
     } else {
       link = binding(action.offerId);
       requireAction(link);
+      if (link.approval) {
+        requireAction(
+          link.listingId === listingId &&
+            link.assignmentRevision === assignmentRevision,
+        );
+        await assigned(link.assignmentRevision);
+      }
       const row = await detail(link.id);
+      if (link.approval) {
+        // Restore only the confirmed editorial snapshot. Quantity and price
+        // can change independently after a successful content update.
+        const pending = pendingAdverts(journal).get(link.id);
+        const decision = pending && journal.get(pending);
+        if (
+          decision?.outcome === "SUCCEEDED" &&
+          decision.command?.operation === "UPDATE_CONTENT" &&
+          !hasPendingWrite(journal, link.id)
+        ) {
+          const intent = journal.get("write:" + pending);
+          const saved = intent.link;
+          if (saved.approval === link.approval) {
+            readManaged(row, saved);
+            requireAction(digest(editable(row)) === saved.content);
+            if (saved.content !== link.content)
+              journal.put(linkKey(link.id), saved);
+            journal.put("write:" + pending, {
+              ...intent,
+              result: {
+                namespace: identity.namespace,
+                externalOfferId: link.id,
+              },
+            });
+            pendingAdverts(journal).delete(link.id);
+            link = saved;
+          }
+        }
+      }
+      before = digest(row);
       plan = await planUpdate({ action, row, link, allowIncrease, profile });
       if (action.type === "CONTENT")
         link = { ...link, content: digest(editable(plan.body)) };
@@ -128,8 +182,7 @@ export function createMarketplace({
         );
       }
       // The order sweep or operator decision can take time. Re-read before the PUT.
-      const last = await detail(link.id);
-      if (digest(last) !== digest(row))
+      if (!link.approval && digest(await detail(link.id)) !== before)
         throw new OlxError("OLX changed during preparation");
     }
     if (
@@ -147,20 +200,41 @@ export function createMarketplace({
     };
     if (deadlineMs - clock().getTime() < 25000)
       throw new OlxError("OLX lease too short");
-    const ack = await partner.request(plan.method, plan.path, plan.body, () => {
-      // The offline stock source is synchronous. Check again after seller verification.
-      if (
-        action.type === "CREATE" ||
-        (action.type === "QUANTITY" && action.quantity > 0)
-      ) {
-        const current = available(link.sku);
-        const required = entry.quantity ?? 1;
-        requireAction(
-          Number.isSafeInteger(current) && current >= required && reconciled(),
-        );
-      }
-      journal.put("write:" + key, entry);
-    });
+    const ack = await partner.request(
+      plan.method,
+      plan.path,
+      plan.body,
+      async () => {
+        if (link.approval) {
+          await assigned(link.assignmentRevision);
+          requireAction((await options.claimActive?.()) === true);
+          requireAction(digest(await detail(link.id)) === before);
+          requireAction((await options.claimActive?.()) === true);
+          requireAction(deadlineMs - clock().getTime() >= 12000);
+        }
+        // The offline stock source is synchronous. Check again after seller verification.
+        if (
+          action.type === "CREATE" ||
+          (action.type === "QUANTITY" && action.quantity > 0)
+        ) {
+          const current = available(link.sku);
+          const required = entry.quantity ?? 1;
+          requireAction(
+            Number.isSafeInteger(current) &&
+              current >= required &&
+              reconciled(),
+          );
+        }
+        if (link.approval) {
+          requireAction(
+            binding(link.id)?.approval === link.approval &&
+              !hasPendingWrite(journal, link.id),
+          );
+        }
+        journal.put("write:" + key, entry);
+        if (link.approval) pendingAdverts(journal).set(link.id, key);
+      },
+    );
     if (action.type === "CREATE" && ack?.data?.id != null)
       journal.put("write:" + key, {
         ...entry,

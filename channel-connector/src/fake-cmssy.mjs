@@ -44,6 +44,7 @@ const sameMoney = (a, b) =>
   a?.amountMinor === b?.amountMinor && a?.currency === b?.currency;
 
 export function createFakeCmssy({
+  assignmentRevision = 1,
   workspaceId,
   accountId,
   clock = () => new Date(),
@@ -54,7 +55,6 @@ export function createFakeCmssy({
   const now = () => clock().getTime();
   const iso = (ms) => (ms == null ? null : new Date(ms).toISOString());
   const calls = [];
-  const assignmentRevision = 1;
   let declaration = null;
   const categories = { generation: 0, items: new Map(), stage: null, last: null };
   const schemaRequests = [];

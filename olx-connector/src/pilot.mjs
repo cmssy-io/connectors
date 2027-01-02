@@ -1,8 +1,9 @@
 // @ts-check
 import { createConnector } from "../../channel-connector/src/index.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
+import { createHandoff } from "./handoff.mjs";
 import { createMarketplace } from "./marketplace.mjs";
-import { readOrder, saleForOrder, syncOrders } from "./orders.mjs";
+import { NeedsReview, readOrder, saleForOrder, syncOrders } from "./orders.mjs";
 import { consumeFeed } from "./feed.mjs";
 import { OlxError } from "./olx.mjs";
 
@@ -18,6 +19,7 @@ export function createPilot({
   clock = () => new Date(),
   policy,
   approveIncrease,
+  listingsOnly = false,
 }) {
   const identity = partner.identity();
   const scope = digest([
@@ -30,6 +32,9 @@ export function createPilot({
   if (journal.get("owner") && journal.get("owner") !== scope)
     throw new OlxError("Foreign OLX journal");
   journal.put("owner", scope);
+  const requireSales = () => {
+    if (listingsOnly) throw new OlxError("OLX sales not enabled");
+  };
   let reconciledAt = null;
   const reviewed = () =>
     journal.entries().filter(([key]) => key.startsWith("order:"));
@@ -44,7 +49,16 @@ export function createPilot({
       )
     );
   };
+  const handoff = createHandoff({
+    config,
+    partner,
+    cmssy,
+    journal,
+    scope,
+    clock,
+  });
   const market = createMarketplace({
+    assigned: handoff.assigned,
     partner,
     journal,
     profile: { ...profile, scope },
@@ -55,9 +69,50 @@ export function createPilot({
   });
   const marketplace = {
     ...market,
-    sale: (id) => readOrder(partner, id),
-    documentForSale: (order) =>
-      saleForOrder(order, partner, market.binding, policy),
+    superseded: async (revision) => {
+      const current = await cmssy.listings.effectiveCapabilities({
+        accountId: config.accountId,
+      });
+      return (
+        Number.isSafeInteger(current?.assignmentRevision) &&
+        current.assignmentRevision > revision
+      );
+    },
+    sale: (id) => {
+      requireSales();
+      return readOrder(partner, id);
+    },
+    documentForSale: async (order, consent = undefined) => {
+      requireSales();
+      // Sales are authorized separately via sales.check and sales.import.
+      const retired = new Map();
+      for (const item of order.items ?? []) {
+        const link = market.binding(item.advertId);
+        if (
+          link?.approval &&
+          !(await handoff.assigned(link.assignmentRevision, {
+            allowRetired: true,
+          }))
+        )
+          retired.set(item.advertId, link.approval);
+      }
+      // Authorize one exact order and its historical links, never a new listing write.
+      const key = "reviewed-sale:" + order.id;
+      const snapshot = retired.size ? digest([order, [...retired]]) : null;
+      if (snapshot && journal.get(key) !== snapshot) {
+        const accepted =
+          consent?.updatedAt === order.updatedAt &&
+          consent.snapshot === journal.get("order:" + order.id)?.snapshot &&
+          consent.snapshot === digest(order) &&
+          [...retired].every(
+            ([id, approval]) => consent.approvals?.[id] === approval,
+          );
+        if (!accepted) throw new NeedsReview("Review historical OLX mapping");
+      }
+      const document = saleForOrder(order, partner, market.binding, policy);
+      if (snapshot && journal.get(key) !== snapshot) journal.put(key, snapshot);
+      return document;
+    },
     sales: async () => {
       if (!reconciled()) throw new OlxError("OLX orders need reconciliation");
       return reviewed()
@@ -66,6 +121,7 @@ export function createPilot({
     },
   };
   const engine = createConnector({
+    supportsPublish: !listingsOnly,
     faults: undefined,
     marketplace,
     cmssy,
@@ -82,22 +138,29 @@ export function createPilot({
     marketplace: {
       ...marketplace,
       async sales() {
+        if (listingsOnly) return null;
         // Cover sales up to the first stock read before certifying that observation.
         await orders(undefined);
         return marketplace.sales();
       },
     },
   });
-  const importSnapshot = (order) =>
+  const importSnapshot = (order, consent = undefined) =>
     createConnector({
       faults: undefined,
       cmssy,
       journal,
       config,
       clock,
-      marketplace: { ...marketplace, sale: async () => order },
+      marketplace: {
+        ...marketplace,
+        sale: async () => order,
+        documentForSale: (snapshot) =>
+          marketplace.documentForSale(snapshot, consent),
+      },
     }).importSale(order.id);
   async function orders(since, maxPages = 50) {
+    requireSales();
     reconciledAt = null;
     const started = clock().getTime();
     const run = await syncOrders({
@@ -117,16 +180,16 @@ export function createPilot({
   }
   async function cycle(since) {
     await partner.verifySeller();
-    const sales = await orders(since);
-    if (!reconciled()) return { sales, paused: true };
+    const sales = listingsOnly ? null : await orders(since);
+    if (!listingsOnly && !reconciled()) return { sales, paused: true };
     const changes = await consumeFeed({
       kind: "adverts",
       since,
       journal,
       get: (path) => partner.request("GET", path),
       handle: async (id) => {
-        if (!market.binding(id)) return;
-        const row = await market.offer(id);
+        const row = await market.offer(id, { feed: true });
+        if (!row) return;
         journal.put("seen:" + id, {
           state: row.state,
           price: row.price,
@@ -139,8 +202,9 @@ export function createPilot({
     const commands = await engine.sync();
     return { sales, changes, commands, paused: false };
   }
-  async function retryOrder(id) {
+  async function retryOrder(id, consent = undefined) {
     const retryId = id.toLowerCase();
+    requireSales();
     reconciledAt = null;
     return syncOrders({
       partner,
@@ -148,11 +212,12 @@ export function createPilot({
       connector: engine,
       policy,
       retryId,
-      importSnapshot,
+      importSnapshot: (order) => importSnapshot(order, consent),
     });
   }
   async function acknowledgeCancellation(rawId, updatedAt) {
     const id = rawId.toLowerCase();
+    requireSales();
     reconciledAt = null;
     const key = "order:" + id;
     const previous = journal.get(key);
@@ -189,10 +254,20 @@ export function createPilot({
     };
   return {
     connector: {
-      observeStock: serialize(observer.observeStock),
+      observeStock: serialize(async (input) => {
+        const link = market.binding(input.externalOfferId);
+        if (link?.approval && link.listingId !== input.listingId)
+          throw new OlxError("OLX listing mismatch");
+        return observer.observeStock({
+          ...input,
+          expectedAssignment: link?.assignmentRevision,
+        });
+      }),
       importSale: serialize((id) => engine.importSale(id.toLowerCase())),
       refreshDecision: serialize(engine.refreshDecision),
     },
+    previewExisting: serialize(handoff.previewExisting),
+    attachExisting: serialize(handoff.attachExisting),
     acknowledgeCancellation: serialize(acknowledgeCancellation),
     marketplace,
     cycle: serialize(cycle),

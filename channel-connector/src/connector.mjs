@@ -30,11 +30,11 @@ export const DECLARATION = {
   })),
 };
 
-const declared = (capabilities) =>
+const declared = (capabilities, declaration) =>
   capabilities.priceContractVersion === PRICE_CONTRACT &&
   capabilities.stockContractVersion === STOCK_CONTRACT &&
   digest(capabilities.operations.map((o) => [o.operation, ...o.kinds]).sort()) ===
-    digest(DECLARATION.operations.map((o) => [o.operation, ...o.kinds]).sort());
+    digest(declaration.operations.map((o) => [o.operation, ...o.kinds]).sort());
 
 const isMoney = (price) =>
   Number.isSafeInteger(price?.amountMinor) &&
@@ -163,7 +163,12 @@ function engine({
   config,
   clock = () => new Date(),
   faults,
+  supportsPublish = true,
 }, guard) {
+  const declaration = supportsPublish ? DECLARATION : {
+    ...DECLARATION,
+    operations: DECLARATION.operations.filter(({ operation }) => operation !== "PUBLISH"),
+  };
   const { accountId, workspaceId } = config;
   const { listings } = cmssy;
   const identity = marketplace.identity();
@@ -365,7 +370,15 @@ function engine({
     if (!go || !(clock().getTime() < budget.deadlineMs)) return guard ? applying : record(key, entry);
     let result;
     try {
-      result = await marketplace.apply(key, planned.action, budget);
+      result = await marketplace.apply(key, planned.action, {
+        ...budget, listingId: command.listingId, assignmentRevision: command.assignmentRevision,
+        // A self-hosted adapter can recheck its claim after slow provider reads.
+        ...(!guard && { claimActive: async () => {
+          const latest = await listings.command({ accountId, commandId: command.commandId });
+          return matchesClaim(accountId, command, latest) && latest.leaseUntil === entry.leaseUntil &&
+            clock().getTime() < budget.deadlineMs;
+        } }),
+      });
     } catch (error) {
       if (error instanceof MarketplaceError)
         return reporting(key, applying, refusal(error, payload),
@@ -455,6 +468,11 @@ function engine({
 
   async function advance(key, item, live) {
     let entry = journal.get(key);
+    // An operator may have settled this command and reassigned the account
+    // while the self-hosted worker was offline. Old claims are no longer readable.
+    if (!guard && entry && !SETTLED.includes(entry.state) && marketplace.superseded &&
+        await marketplace.superseded(entry.command.assignmentRevision))
+      return record(key, { state: "UNKNOWN", command: entry.command, reason: "ASSIGNMENT_CHANGED", applied: null });
     if (!entry || entry.state === "REFUSED") entry = await claim(key, item, live);
     else if (entry.state === "CLAIMING") entry = await reconcileClaim(key, entry);
     if (entry.state === "CLAIMED") entry = await apply(key, entry, live);
@@ -499,14 +517,14 @@ function engine({
     const current = await listings.effectiveCapabilities({ accountId });
     if (current.contractVersion !== CONTRACT)
       throw new Error("Cmssy speaks listing contract " + current.contractVersion);
-    if (declared(current)) return current;
+    if (declared(current, declaration)) return current;
     if (live && !(await live())) return null;
     summary.announced = true;
     return listings.announceCapabilities({
       accountId,
       assignmentRevision: current.assignmentRevision,
       expectedRevision: current.declarationRevision,
-      ...DECLARATION,
+      ...declaration,
     });
   }
 
@@ -660,7 +678,7 @@ function engine({
     return summary;
   }
 
-  async function observeStock({ listingId, externalOfferId }) {
+  async function observeStock({ listingId, externalOfferId, expectedAssignment = undefined }) {
     const before = await marketplace.offer(externalOfferId);
     if (!before) throw new Error("The marketplace has no such offer");
     if (!Number.isSafeInteger(before.quantity)) throw new Error("Stock not observable");
@@ -671,8 +689,10 @@ function engine({
     if (!Number.isSafeInteger(seen?.quantity)) throw new Error("Stock not observable");
     const reconciled =
       seen.version === before.version &&
-      sold.every((sale) => journal.get(keyOf("sale", sale.id))?.state === "DONE");
+      Array.isArray(sold) && sold.every((sale) => journal.get(keyOf("sale", sale.id))?.state === "DONE");
     const { assignmentRevision } = await listings.effectiveCapabilities({ accountId });
+    if (expectedAssignment !== undefined && assignmentRevision !== expectedAssignment)
+      throw new Error("Stock assignment changed during observation");
     const observedStock = {
       quantity: seen.quantity,
       sourceVersion: seen.version,
@@ -845,7 +865,7 @@ function engine({
       const { contractVersion, priceContractVersion, stockContractVersion } = capabilities;
       if (contractVersion !== CONTRACT)
         throw new Error("unsupported listing contract " + contractVersion);
-      return declared(capabilities)
+      return declared(capabilities, declaration)
         ? {
             detail: `listing ${contractVersion}, price ${priceContractVersion}, stock ${stockContractVersion}`,
           }

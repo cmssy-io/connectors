@@ -1,11 +1,12 @@
 // @ts-check
+import { digest } from "../../channel-connector/src/config.mjs";
 import { creationTime } from "../../channel-connector/src/marketplace.mjs";
 import { OlxError, identifier } from "./olx.mjs";
 import { SaleChangedError } from "../../channel-connector/src/index.mjs";
 import { consumeFeed, feedId } from "./feed.mjs";
 
 const amount = (n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
-class NeedsReview extends OlxError {}
+export class NeedsReview extends OlxError {}
 function check(ok) {
   if (!ok) throw new NeedsReview("Unverified OLX order");
 }
@@ -149,7 +150,12 @@ export async function syncOrders({
       labelAvailable: order.labelAvailable,
     };
     const review = (reason) =>
-      journal.put(key, { ...receipt, stage: "REVIEW", reason });
+      journal.put(key, {
+        ...receipt,
+        stage: "REVIEW",
+        reason,
+        snapshot: digest(order),
+      });
     if (
       order.blocked ||
       !policy.importStatuses.includes(order.status) ||
