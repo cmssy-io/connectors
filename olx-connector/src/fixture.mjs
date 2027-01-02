@@ -46,7 +46,7 @@ export const profile = {
   ],
 };
 
-export function fixture() {
+export function fixture({ listingsOnly = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "olx-pilot-"));
   const config = {
     workspaceId: "a".repeat(24),
@@ -128,6 +128,7 @@ export function fixture() {
   };
   const journal = openJournal({ dir, scope: "fixture" });
   const worker = createPilot({
+    listingsOnly,
     partner,
     journal,
     config,

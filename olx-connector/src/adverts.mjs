@@ -127,7 +127,9 @@ export function editable(row) {
 export function readManaged(row, link) {
   if (
     identifier(row?.id) !== link.id ||
-    String(row.external_id) !== link.externalId
+    (link.reference
+      ? digest(row.external_id ?? null) !== link.reference
+      : String(row.external_id) !== link.externalId)
   )
     throw new OlxError("Foreign OLX advert");
   const price = fixedPrice(row.price);
@@ -153,7 +155,7 @@ export function readManaged(row, link) {
     quantity,
     version: digest([
       link.id,
-      link.externalId,
+      link.reference ?? link.externalId,
       state,
       quantity,
       row.updated_at ?? null,

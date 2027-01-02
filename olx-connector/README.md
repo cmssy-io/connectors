@@ -105,6 +105,20 @@ Wymaga wersji API Cmssy z `checkCatalogProbe` i `answerCatalogProbe`. Używaj ty
 
 ## Przejęcie istniejących ogłoszeń - próba offline
 
+### Powiązanie w adapterze po przejęciu katalogu
+
+W lokalnym pilocie `createPilot` operator przekazuje zatwierdzony wiersz z aktywnego katalogu. Wiersz zawiera `workspaceId`, `integrationId`, `accountId`, `sellerId`, `assignmentRevision`, `listingId`, `externalOfferId`, `sku` z zatwierdzonej mapy oraz `fingerprint` z `discoveryOffer`. Host odpowiada za pochodzenie wiersza i decyzję operatora. Klucz integracji nie pobiera listy dostępnej tylko w panelu. Automatyczny eksport z panelu i zapis na żywym koncie nie są częścią pilota.
+
+1. Wywołaj `await pilot.previewExisting(target)`. Sprawdź propozycję, w tym SKU i ID ogłoszenia. Sam odczyt niczego nie przypisuje.
+2. Dla zatwierdzonego wyboru wywołaj `await pilot.attachExisting(target, preview.approval)`. Konektor ponownie sprawdza aktualność przypisania i pobiera ogłoszenie. Przy zgodności zapisuje powiązanie lokalnie bez publikacji. Niezmienione ponowienie zwraca `false`. Konflikt wymaga przeglądu.
+3. Zmiany wymagają osobnego polecenia Cmssy na tę ofertę i rewizję przypisania. Przejęcie katalogu nie nadaje uprawnień do importu sprzedaży. Wybierz `listingsOnly: true`, gdy sprzedaż prowadzi inny system. W tym trybie pilot pomija zamówienia, nie potwierdza ich rozliczenia, nie publikuje i pozwala wyłącznie na wyzerowanie ilości. Odrzuca też zmniejszenie do wartości dodatniej. Wspólna obsługa wymaga osobnego przypisania sprzedaży i jej uprawnień. Wyzerowanie ilości w Przesyłkach nie kończy ogłoszenia.
+
+Samo `listings:sync` pozwala odpowiedzieć na próbkę. Do pilota poleceń na izolowanym koncie testowym potrzeba również `listings:schema` i `listings:commands`. Po zmianie rewizji przypisania potwierdź powiązanie ponownie. Nierozliczony zapis blokuje ponowne przejęcie do czasu potwierdzenia wyniku lub odczytania ostatecznej decyzji operatora przez `pilot.connector.refreshDecision(commandId)`. Ponowny odczyt przed wysyłką nie gwarantuje atomowości zmian u dostawcy.
+
+Przykład z transportem offline znajdziesz w [teście przejęcia](test/handoff.test.mjs).
+
+### Symulacja operacji masowych
+
 Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.
 
 [Symulator](src/adoption.mjs) przygotowuje plan jednej operacji na całym wyborze. Przed zatwierdzeniem pokaż liczbę zmian, wyjątki, koszt i przekroczone limity. Zatwierdzenie dotyczy dokładnie tej wersji planu. W czasie pracy pokazuj liczniki `done`, `skipped`, `review` i `pending`. Wznawiaj z ostatniego zapisanego stanu. Funkcja `onCheckpoint` musi utrwalić aktualną wersję przed powrotem. W teście nie ma trwałej bazy ani mechanizmu naliczania opłat.
