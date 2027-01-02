@@ -67,7 +67,11 @@ const cursor = safeText(PATTERNS.cursor);
 const cycleShape = shape({ digest, offset: int, total: int });
 const cycle = (value) => cycleShape(value) && value.offset <= value.total;
 
-const SCOPE = { workspaceId: id, integrationId: id, environment: oneOf(ENVIRONMENTS), accountId: id, stream: id };
+const ACCOUNT = { workspaceId: id, integrationId: id, environment: oneOf(ENVIRONMENTS), accountId: id };
+const SCOPE = { ...ACCOUNT, stream: id };
+const STREAM = { stream: id, expectedRevision: int };
+const SELLER = { marketplace: id, environment: oneOf(ENVIRONMENTS), sellerId: id };
+const EXPORT = { ...ACCOUNT, ...SELLER, restoreId: nullable(generation), streams: listOf(shape(STREAM), Infinity) };
 const INTENT = { restoreId: restoreGuard, expectedRevision: optional(int), operationId: id, fingerprint: digest, kind };
 const COMMIT = {
   restoreId: restoreGuard,
@@ -102,7 +106,7 @@ const STATE = {
 };
 const MAPPING = { localId: id, remoteId: id };
 // One external object. No installation or stream in it: every installation of one seller meets on the same lease.
-const RESOURCE = { marketplace: id, environment: oneOf(ENVIRONMENTS), sellerId: id, kind: id, resourceId: id };
+const RESOURCE = { ...SELLER, kind: id, resourceId: id };
 const ttl = (value) => Number.isInteger(value) && value >= 1 && value <= MAX_LEASE_TTL_MS;
 const CLAIM = { resource: shape(RESOURCE), owner: id, ttlMs: ttl };
 const FENCE = { resource: shape(RESOURCE), owner: id, generation: (value) => int(value) && value >= 1, epoch: generation, expiresAt: Number.isSafeInteger };
@@ -166,6 +170,23 @@ export const validId = (name, value) => (id(value) ? value : fail("INVALID", `${
 export function scopeOf(input) {
   const scope = pick(check("scope", input, SCOPE), SCOPE);
   return { scope, key: keyOf(scope) };
+}
+
+// Capture the host's approved roster before any async authorization. A stream
+// list is a completeness check, never a request to silently omit other work.
+export function accountExportOf(input) {
+  const request = pick(check("export", input, EXPORT), EXPORT);
+  request.streams = Array.from(request.streams, row => pick(row, STREAM));
+  check("export", request, EXPORT);
+  const account = pick(request, ACCOUNT);
+  const seller = pick(request, SELLER);
+  const expected = new Map(request.streams.map(({ stream, expectedRevision }) =>
+    [scopeOf({ ...account, stream }).key, expectedRevision]));
+  if (!expected.size || expected.size !== request.streams.length) fail("INVALID", "provide distinct streams");
+  // The fifth component of a scope key is the stream. Include the separator
+  // so an account prefix cannot also name a sibling account.
+  const prefix = row => keyOf(row).slice(0, -1) + ",";
+  return { request, expected, prefix: prefix(account), sellerPrefix: prefix(seller) };
 }
 
 export const intentOf = (input) => pick(check("intent", input, INTENT), INTENT);

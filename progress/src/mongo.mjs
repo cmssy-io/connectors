@@ -7,6 +7,7 @@ import {
   OUTCOMES,
   PATTERNS,
   ProgressError,
+  accountExportOf,
   blockOf,
   checkLease,
   claimOf,
@@ -309,6 +310,58 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
     };
   }
 
+  // Lease ownership spans installations. Test only for existence, never
+  // include a different installation's pending operations in the export.
+  async function checkSeller(session, { seller, expected, request }) {
+    const options = { session, projection: { _id: 1 } };
+    if (await leases.findOne({ _id: seller, ...LIVE }, options))
+      fail("LEASE_HELD", "stop seller workers before transfer");
+    const keys = [...expected.keys()];
+    const shared = [seller, unattributedKey(request.environment)];
+    if (await intents.findOne({ r: { $in: shared }, k: { $nin: keys } }, options) ||
+        await intents.findOne({ k: { $in: keys }, r: { $nin: shared } }, options))
+      fail("INTENT_CONFLICT", "reconcile unresolved effects before transfer");
+  }
+
+  async function readHeads(session, selection) {
+    const partitions = new Map();
+    const stored = await meta.findOne({ _id: "store" }, { session });
+    const filter = selection ? { _id: selection.prefix } : {};
+    const rows = await heads.find(filter, { session }).toArray();
+    const incomplete = () => fail("SCOPE_CONFLICT", "account stream roster changed");
+    if (selection && rows.length !== selection.expected.size) incomplete();
+    for (const head of rows) {
+      if (!stored || head.restoreId !== stored.restoreId) fail("SNAPSHOT_INVALID", "restore generation mismatch");
+      if (scopeOf(head.scope).key !== head._id) fail("SNAPSHOT_INVALID", "the stored scope differs from its partition key");
+      if (selection) {
+        if (!selection.expected.has(head._id)) incomplete();
+        if (head.restoreId !== selection.request.restoreId) fail("RESTORE_CONFLICT", "restore generation changed");
+        if (head.revision !== selection.expected.get(head._id)) fail("REVISION_CONFLICT", "stream revision changed");
+        if (head.mode !== "BLOCKED" || head.blockReason !== "TRANSFER") fail("MODE_CONFLICT", "stop all streams for transfer");
+      }
+      partitions.set(head._id, { ...head, receipts: [], mappings: [] });
+    }
+    if (selection) await checkSeller(session, selection);
+    return partitions;
+  }
+
+  function snapshot(selection) {
+    return tx(async session => {
+      const partitions = await readHeads(session, selection);
+      const filter = selection ? { k: selection.prefix } : {};
+      for (const [collection, field] of [[receipts, "receipts"], [mappings, "mappings"]]) {
+        for (const row of await collection.find(filter, { session }).toArray()) {
+          const owner = partitions.get(row.k);
+          if (!owner) fail("SNAPSHOT_INVALID", "a stored row has no partition");
+          owner[field].push(row);
+        }
+      }
+      const result = sealSnapshot([...partitions.values()]);
+      openSnapshot(result, newRestoreId());
+      return result;
+    });
+  }
+
   return {
     requireLease,
     scope: partition,
@@ -363,26 +416,29 @@ export async function openMongoProgressStore({ client, dbName, requireLease = fa
       });
     },
     async snapshot() {
-      return tx(async (session) => {
-        const all = (collection) => collection.find({}, { session }).toArray();
-        const partitions = new Map();
-        const stored = await meta.findOne({ _id: "store" }, { session });
-        for (const head of await all(heads)) {
-          if (!stored || head.restoreId !== stored.restoreId) fail("SNAPSHOT_INVALID", "restore generation mismatch");
-          if (scopeOf(head.scope).key !== head._id) fail("SNAPSHOT_INVALID", "the stored scope differs from its partition key");
-          partitions.set(head._id, { ...head, receipts: [], mappings: [] });
+      if (arguments.length) fail("INVALID", "use exportAccount for a scoped transfer");
+      return snapshot();
+    },
+    async exportAccount(input, authorize) {
+      if (!requireLease) fail("LEASE_REQUIRED", "reopen with required leases before transfer");
+      const { request, expected, prefix, sellerPrefix } = accountExportOf(input);
+      const anchored = prefix => new RegExp("^" + prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      const selection = { request, expected, prefix: anchored(prefix), seller: anchored(sellerPrefix) };
+      const check = async phase => {
+        try {
+          if (typeof authorize === "function" && await authorize(phase, structuredClone(request)) === true) return;
+        } catch {
+          // A policy service error may contain credentials.
         }
-        for (const [collection, field] of [[receipts, "receipts"], [mappings, "mappings"]]) {
-          for (const row of await all(collection)) {
-            const owner = partitions.get(row.k);
-            if (!owner) fail("SNAPSHOT_INVALID", "a stored row has no partition");
-            owner[field].push(row);
-          }
-        }
-        const snapshot = sealSnapshot([...partitions.values()]);
-        openSnapshot(snapshot, newRestoreId());
-        return snapshot;
-      });
+        fail("UNAUTHORIZED", "account export not authorized");
+      };
+      // Never run policy callbacks inside a retryable database transaction.
+      await check("INSPECT");
+      const result = await snapshot(selection);
+      await check("RELEASE");
+      // A blocked writer can still settle an outstanding intent.
+      await tx(session => readHeads(session, selection));
+      return result;
     },
     async restore(snapshot) {
       unfenced();
