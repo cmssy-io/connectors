@@ -451,6 +451,7 @@ export async function openSqliteProgressStore({ path, readOnly = false, busyTime
       }, "DEFERRED");
     },
     async snapshot() {
+      if (arguments.length) fail("INVALID", "snapshot takes no filters");
       return tx(() => {
         metadata();
         const owned = (sql, map) => Object.groupBy(q(sql).all().map((row) => ({ k: row.k, row: map(row) })), (entry) => entry.k);

@@ -191,6 +191,29 @@ Limit: an opaque id or cursor is checked for shape, not meaning. A caller that p
 
 `{ format: "cmssy-progress-snapshot", version: 1, digest, partitions }` - read in one snapshot transaction, canonical order, sha256 digest over the content. `restore` refuses an unknown version, a digest mismatch, unknown fields and broken invariants (`SNAPSHOT_INVALID`). Snapshot and restore each run in a single transaction, so they are bound by MongoDB's transaction size and time limits.
 
+### Move one hosted account to a self-hosted store
+
+`snapshot()` always covers the entire database. Both adapters reject arguments. Keep full backups and store handles private to the operator. For one account, a trusted Mongo host can use the following procedure.
+
+1. Authenticate the operator. Resolve the installation within its organization and workspace, and the canonical marketplace and seller from verified host records. Reserve this seller for **one** destination in a durable host ledger. Stop admission across all installations, drain workers and revoke their access. Reopen with `requireLease: true`. Never mix in unfenced writers.
+2. Block each active stream under a lease with reason `TRANSFER`, recording the resulting revisions. On retry, accept only this transfer's recorded blocks. Stop for any other block. Resolve pending work offline and require independent evidence before a separate operator unblock and fresh transfer. Release all leases. Keep the source offline, including receipt settlement and new streams.
+3. Build the approved roster from the host's records after blocking. Include the current generation (`null` on a fresh store) and each stream's revision. Supply a host-owned policy callback that checks current entitlement to export this exact account and roster. Never accept a policy from the caller.
+
+```js
+const snapshot = await hosted.exportAccount({
+  workspaceId, integrationId, environment, accountId, marketplace, sellerId, restoreId,
+  streams: [
+    { stream: "listings", expectedRevision: listingsRevision },
+    { stream: "stock", expectedRevision: stockRevision },
+  ],
+}, authorizeTransfer);
+```
+
+4. The callback receives `(phase, request)` before reading data (`INSPECT`) and before releasing the result (`RELEASE`). Both decisions must return or resolve to literal `true`. Both reads reject live seller leases, unresolved shared effects outside the roster (including restored effects without a known resource), and pending resources of another seller within the roster. A final check rejects changed heads. The checks cannot fence a writer after export. If the roster, generation or revision changed, keep the workers stopped and obtain fresh approval.
+5. Send the v1 snapshot over a private authenticated channel. It contains mapping IDs, checkpoints and receipts. Its digest detects corruption and does not authenticate the sender. The export loads one account in memory and is subject to Mongo transaction limits. It leaves the source intact.
+6. On the destination, call `await freshSqliteStore.restore(snapshot)` with exclusive access to a new empty store. Verify each cursor, cycle, mapping and receipt. Resolve pending effects from independent evidence before unblocking. Leases and login credentials do not transfer. Reauthorize locally. Confirm that all previous writers and refresh owners remain disabled before starting the sole approved destination.
+7. The snapshot is reusable. The store does not authorize activation. If activation or delivery is uncertain, stop and reconcile with the recorded destination. Never activate a second copy or restart the source on timeout. See the [cutover runbook](CUTOVER.md).
+
 ## Adding an adapter
 
 Reuse `scopeOf`, `intentOf`, `commitOf`, `planBegin`, `planCommit`, `planBlock`, `planUnblock`, `sealSnapshot`, `openSnapshot`, then:
