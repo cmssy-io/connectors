@@ -1,6 +1,7 @@
 // @ts-check
 import { createConnector } from "../../channel-connector/src/index.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
+import { previewDelivery } from "./delivery.mjs";
 import { createHandoff } from "./handoff.mjs";
 import { createMarketplace } from "./marketplace.mjs";
 import { NeedsReview, readOrder, saleForOrder, syncOrders } from "./orders.mjs";
@@ -266,6 +267,9 @@ export function createPilot({
       importSale: serialize((id) => engine.importSale(id.toLowerCase())),
       refreshDecision: serialize(engine.refreshDecision),
     },
+    previewDelivery: serialize((input) =>
+      previewDelivery({ partner, journal, handoff, serialize }, input),
+    ),
     previewExisting: serialize(handoff.previewExisting),
     attachExisting: serialize(handoff.attachExisting),
     acknowledgeCancellation: serialize(acknowledgeCancellation),
