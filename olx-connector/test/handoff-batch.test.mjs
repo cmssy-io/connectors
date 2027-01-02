@@ -1,8 +1,10 @@
 // @ts-check
 import test from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, statSync } from "node:fs";
+import { digest } from "../../channel-connector/src/config.mjs";
+import { copyFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { openJournal } from "../../channel-connector/src/index.mjs";
 import { createPilotPartner, OlxRateLimit } from "../src/olx.mjs";
 import { createBody } from "../src/adverts.mjs";
@@ -482,4 +484,176 @@ test("replay after a content command keeps the confirmed link without restoring 
     w.writes.map((x) => [x.method, x.path]),
     [["PUT", "adverts/701"]],
   );
+});
+
+async function approvedScope(t) {
+  const { w, rows } = await approvedRows(t, 3);
+  const { workspaceId, integrationId, accountId } = w.config;
+  const file = join(w.dir, "map.tsv");
+  const map =
+    ["v1", workspaceId, integrationId, accountId, "42"].join("\t") +
+    "\n" +
+    rows
+      .map(({ target }) => [target.externalOfferId, target.sku].join("\t"))
+      .join("\n");
+  writeFileSync(file, map);
+  const links = rows.map(({ target }) => {
+    const { listingId, externalOfferId, sku } = target;
+    const o = discoveryOffer(w.rows.get(externalOfferId), since);
+    const mark = digest([
+      o.fingerprint,
+      o.state,
+      sku,
+      o.categoryId,
+      o.quantity,
+      o.price?.amountMinor ?? null,
+      o.price?.currency ?? null,
+    ]);
+    return { namespace: "adverts", externalOfferId, listingId, mark };
+  });
+  const calls = [];
+  const setId = "9".repeat(24);
+  const api = Object.assign(w.cmssy, {
+    async execute(query, variables) {
+      assert.match(query, /approvedCatalogPage/);
+      calls.push(variables);
+      return {
+        listing: {
+          approvedCatalogPage: {
+            accountId,
+            assignmentRevision: 1,
+            setId,
+            page: variables.page,
+            pageCount: 2,
+            total: links.length,
+            links: variables.page ? links : [],
+          },
+        },
+      };
+    },
+  });
+  const env = {
+    OLX_SKU_MAP_FILE: file,
+    OLX_SKU_MAP_SHA256: createHash("sha256").update(map).digest("hex"),
+  };
+  return { w, api, calls, setId, env, links, rows };
+}
+
+test("approved preview pins all Cmssy pages and hands only verified candidates to the existing batch", async (t) => {
+  const { w, calls, setId, env, rows } = await approvedScope(t);
+  const approvalFingerprint = "d".repeat(64);
+  const job = await w.worker.previewApprovedCatalog({
+    env,
+    approvalFingerprint,
+  });
+  const result = await job.nextPage();
+  assert.equal(result.done, true);
+  assert.equal(result.setId, setId);
+  assert.deepEqual(result.counts, { READY: 3 });
+  assert.equal(w.worker.marketplace.binding("701"), undefined);
+  const expected = {
+    accountId: w.config.accountId,
+    source: { marketplace: "olx", account: "42" },
+    assignmentRevision: 1,
+    approvalFingerprint,
+  };
+  assert.deepEqual(calls, [
+    { ...expected, page: 0, setId: null },
+    { ...expected, page: 1, setId },
+    { ...expected, page: 0, setId },
+    { ...expected, page: 1, setId },
+  ]);
+  assert.deepEqual(
+    result.rows.map((r) => r.approval),
+    rows.map((r) => r.approval),
+  );
+  const attached = await finish(
+    await w.worker.attachExistingBatch({ batchId, rows: result.rows }),
+  );
+  assert.deepEqual(attached.counts, { ATTACHED: 3 });
+  assert.equal(w.writes.length, 0);
+});
+
+test("approved preview separates missing and changed adverts and rejects a retired set", async (t) => {
+  const { w, env, links } = await approvedScope(t);
+  w.rows.delete("703");
+  links[0].mark = "e".repeat(64);
+  const job = await w.worker.previewApprovedCatalog({ env });
+  let result;
+  do result = await job.nextPage();
+  while (!result.done);
+  assert.deepEqual(result.counts, { REVIEW: 1, READY: 1, NOT_FOUND: 1 });
+  assert.deepEqual(
+    result.rows.map((row) => row.target.externalOfferId),
+    ["702"],
+  );
+  const retry = await w.worker.previewApprovedCatalog({ env });
+  Object.assign(w.cmssy, {
+    execute: async () => {
+      throw new Error("retired");
+    },
+  });
+  await assert.rejects(async () => {
+    while (!(await retry.nextPage()).done) {
+      /* continue */
+    }
+  });
+  assert.equal(w.worker.marketplace.binding("702"), undefined);
+  assert.equal(w.writes.length, 0);
+});
+
+test("approved preview isolates all offers sharing a listing without blocking other rows", async (t) => {
+  const { w, links, env } = await approvedScope(t);
+  links[1].listingId = links[0].listingId;
+  const job = await w.worker.previewApprovedCatalog({ env });
+  const result = await job.nextPage();
+  assert.deepEqual(
+    result.items.map((row) => row.code),
+    ["REVIEW", "REVIEW", "READY"],
+  );
+  assert.deepEqual(
+    result.rows.map((row) => row.target.externalOfferId),
+    ["703"],
+  );
+  assert.equal(w.writes.length, 0);
+});
+
+test(
+  "approved preview releases the pilot queue between final catalog reads",
+  { timeout: 3000 },
+  async (t) => {
+    const { w, api, links, env, rows } = await approvedScope(t);
+    const job = await w.worker.previewApprovedCatalog({ env });
+    const execute = api.execute;
+    let advanced = false;
+    api.execute = async (q, vars) => {
+      if (!vars.page) {
+        await w.worker.previewExisting(rows[0].target);
+        advanced = true;
+        links[0].mark = "e".repeat(64);
+      }
+      return execute(q, vars);
+    };
+    await assert.rejects(job.nextPage(), /handoff changed/);
+    assert.equal(advanced, true);
+    assert.equal(w.writes.length, 0);
+  },
+);
+
+test("approved preview checks readiness again after validating the last page", async (t) => {
+  const { w, api, env } = await approvedScope(t);
+  const job = await w.worker.previewApprovedCatalog({ env });
+  const execute = api.execute;
+  api.execute = async (q, vars) => {
+    if (vars.page === 1)
+      Object.assign(w.cmssy.listings, {
+        effectiveCapabilities: async () => ({
+          status: "WITHDRAWN",
+          assignmentRevision: 1,
+        }),
+      });
+    return execute(q, vars);
+  };
+  await assert.rejects(job.nextPage(), /handoff changed/);
+  assert.equal(w.writes.length, 0);
 });

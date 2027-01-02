@@ -6,6 +6,12 @@ import {
   MAX_ROWS,
   previewPages,
 } from "./preview-pages.mjs";
+import {
+  approvedPage,
+  readApprovedCatalog,
+  verifiedTarget,
+} from "./approved-catalog.mjs";
+import { readSkuMap } from "./discovery-sku.mjs";
 import { editable, readManaged } from "./adverts.mjs";
 import { discoveryOffer } from "./discovery-offer.mjs";
 import { identifier, OlxError, OlxAdvertMissing } from "./olx.mjs";
@@ -260,6 +266,97 @@ export function createHandoff({
     });
   }
 
+  async function previewApprovedCatalog(
+    { env, approvalFingerprint },
+    serialize,
+  ) {
+    check(identity.marketplace === "olx" && identity.namespace === "adverts");
+    const sellerId = identity.account;
+    const skuMap = readSkuMap(config, sellerId, env);
+    const current = await cmssy.listings.effectiveCapabilities({ accountId });
+    check(current?.status === "READY" && skuMap);
+    const assignmentRevision = current.assignmentRevision;
+    const scope = { config, sellerId, assignmentRevision };
+    const load = (expectedSetId = null) =>
+      readApprovedCatalog({
+        ...scope,
+        skuMap,
+        expectedSetId,
+        readPage: (input) =>
+          approvedPage(cmssy, {
+            ...input,
+            source: { marketplace: "olx", account: sellerId },
+            approvalFingerprint,
+          }),
+      });
+    const { links, setId } = await load();
+    check(links.length);
+    const selection = new Map(
+      links.map((link) => [link.externalOfferId, link]),
+    );
+    const seen = new Set();
+    const ambiguous = new Set();
+    for (const { listingId } of links) {
+      if (seen.has(listingId)) ambiguous.add(listingId);
+      seen.add(listingId);
+    }
+    const finish = serialize(async (result) => {
+      await assigned(assignmentRevision);
+      const counts = {};
+      const items = [];
+      const rows = [];
+      for (const { externalOfferId, listingId, sku } of links) {
+        const candidate = result(externalOfferId);
+        const { code, approval } = batchResult(candidate);
+        counts[code] = (counts[code] ?? 0) + 1;
+        items.push({ externalOfferId, listingId, sku, code });
+        if (code === "READY") rows.push({ target: candidate.target, approval });
+      }
+      return { setId, counts, items, rows };
+    });
+    return previewPages({
+      selection,
+      // previewPages coalesces calls on this handle. Queue only the OLX read
+      // and the final journal decision, never the loop over Cmssy pages.
+      serialize: (fn) => fn,
+      requireValid: check,
+      read: serialize(
+        assignedReader(partner, () => assigned(assignmentRevision)),
+      ),
+      inspect(row, link) {
+        if (ambiguous.has(link.listingId)) return null;
+        try {
+          const target = verifiedTarget({
+            ...scope,
+            link,
+            row,
+            observedAt: clock().toISOString(),
+          });
+          const candidate = candidateFor(row, validateTarget(target));
+          return candidate && { ...candidate, target };
+        } catch (error) {
+          if (!(error instanceof OlxError)) throw error;
+          return null;
+        }
+      },
+      async complete(result) {
+        // A seller scan can take hours. Verify every page again before
+        // returning any candidates. This is still only an observation.
+        const live = await load(setId);
+        check(
+          live.links.length === links.length &&
+            live.links.every(
+              (link, i) =>
+                link.externalOfferId === links[i].externalOfferId &&
+                link.listingId === links[i].listingId &&
+                link.mark === links[i].mark,
+            ),
+        );
+        return finish(result);
+      },
+    });
+  }
+
   async function attachExisting(input, approval) {
     const snapshot = await inspect(input);
     check(snapshot.approval === approval);
@@ -409,6 +506,7 @@ export function createHandoff({
   return {
     previewExisting,
     previewExistingBatch,
+    previewApprovedCatalog,
     attachExisting,
     attachExistingBatch,
     assigned,
