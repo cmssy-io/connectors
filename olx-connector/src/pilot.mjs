@@ -253,6 +253,8 @@ export function createPilot({
       );
       return run;
     };
+  const previewExisting = serialize(handoff.previewExisting);
+  const attachExisting = serialize(handoff.attachExisting);
   return {
     connector: {
       observeStock: serialize(async (input) => {
@@ -270,8 +272,12 @@ export function createPilot({
     previewDelivery: serialize((input) =>
       previewDelivery({ partner, journal, handoff, serialize }, input),
     ),
-    previewExisting: serialize(handoff.previewExisting),
-    attachExisting: serialize(handoff.attachExisting),
+    // Capture primitive inputs now. Only nextPage touches the partner or journal.
+    previewExistingBatch: async (targets) =>
+      handoff.previewExistingBatch(targets, serialize),
+    previewExisting: (target) => previewExisting({ ...target }),
+    attachExisting: (target, approval) =>
+      attachExisting({ ...target }, approval),
     acknowledgeCancellation: serialize(acknowledgeCancellation),
     marketplace,
     cycle: serialize(cycle),

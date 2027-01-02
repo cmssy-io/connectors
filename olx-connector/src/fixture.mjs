@@ -92,6 +92,13 @@ export function fixture({ listingsOnly = false } = {}) {
     }
     if (path.startsWith("orders/")) return Response.json(sales.get(id));
     if (init.method === "GET") {
+      if (path === "adverts" && target.searchParams.has("offset")) {
+        const offset = Number(target.searchParams.get("offset"));
+        const limit = Number(target.searchParams.get("limit"));
+        return Response.json({
+          data: [...rows.values()].slice(offset, offset + limit),
+        });
+      }
       if (path === "adverts")
         return Response.json({
           data: [...rows.values()].filter(

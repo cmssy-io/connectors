@@ -119,6 +119,24 @@ Przed przełączeniem rozlicz wszystkie niepewne zapisy. Odczytaj decyzje operat
 
 Przykład z transportem offline znajdziesz w [teście przejęcia](test/handoff.test.mjs).
 
+### Podgląd powiązań dla dużego katalogu
+
+Zamiast wywoływać `previewExisting` osobno dla każdego wiersza, przekaż tablicę zatwierdzonych mapowań z jednej rewizji przypisania. W jednej tablicy każdy identyfikator ogłoszenia i każda oferta Cmssy mogą wystąpić tylko raz. Przy podziale na grupy host pilnuje spójności aktualnej mapy. Dziennik zachowuje też historyczne powiązania dla opóźnionych zamówień. Przy kilku rozproszonych pozycjach tańszy może być podgląd pojedynczy.
+
+```js
+const scan = await pilot.previewExistingBatch(targets);
+let result;
+do {
+  result = await scan.nextPage();
+  console.log(result.checked, result.total);
+} while (!result.done);
+console.log(result.counts);
+```
+
+- Konektor czyta po 50 ogłoszeń do znalezienia wszystkich wybranych lub końca listy. Limit wynosi 250 000 odczytanych wierszy. Każda strona potwierdza sprzedawcę i przypisanie. Po `OlxRateLimit` odczekaj zgodnie z `retryAfter` lub zastosuj narastające opóźnienie z limitem prób i ponów tę samą stronę. Po restarcie zacznij podgląd od początku.
+- Dopiero końcowy wynik zawiera `items` w kolejności wejściowej. Sprawdź `externalOfferId`, `listingId` i `sku`. Odłóż `REVIEW` (np. zmiana danych lub konflikt) i `NOT_FOUND` (brak w odczycie). Pomiń `ALREADY_ATTACHED`. Tylko dla wybranych przez operatora pozycji `READY` wywołuj kolejno `attachExisting(target, item.approval)`.
+- Podgląd niczego nie przypisuje. Lista OLX może się różnić od szczegółów ogłoszenia. Każde przypisanie sprawdza aktualny szczegół, więc przy rozbieżności wróć do pojedynczego podglądu. Brak w odczycie nie oznacza usunięcia ogłoszenia.
+
 ### Podgląd Przesyłek dla grupy przejętych ogłoszeń
 
 W pilocie wybierz raz przewoźników i rozmiar dla grupy. Host przekazuje powiązania zatwierdzone przez `attachExisting` i pomiary zapakowanego towaru. Przykład używa jednej pozycji i sztucznego identyfikatora paczki.
