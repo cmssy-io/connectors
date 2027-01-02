@@ -9,6 +9,7 @@ import {
   getVariableValues,
 } from "graphql";
 import { createCommerceApi } from "@cmssy/core/commerce";
+import { catalogProbePort } from "../../channel-connector/src/catalog-probe.mjs";
 import { discoveryPort } from "../../channel-connector/src/discovery-wire.mjs";
 import { discoveryOffer } from "../src/discovery-offer.mjs";
 import { fixture, listing, money, since } from "../src/fixture.mjs";
@@ -87,6 +88,35 @@ calls.push(
   },
   { area: "discovery", name: "defer", input: [scanId, observedAt] },
 );
+const probe = {
+  planId: scanId,
+  expectedRevision: "0".repeat(64),
+  nonce: "00000000-cab5-4000-abcd-000000000000",
+  accountId: "a".repeat(24),
+  successorIntegrationId: "b".repeat(24),
+  tokenId: "c".repeat(24),
+  keys: [{ namespace: "adverts", externalOfferId: "123" }],
+};
+calls.push(
+  {
+    area: "probe",
+    name: "check",
+    input: [probe, { marketplace: "olx", account: "42" }],
+  },
+  {
+    area: "probe",
+    name: "answer",
+    input: [
+      probe,
+      [
+        discoveryOffer(
+          { id: 123, title: "QA", status: "active", category_id: 100 },
+          observedAt,
+        ),
+      ],
+    ],
+  },
+);
 const names = new Set();
 for (const { area, name, input } of calls) {
   /** @type {{query:string,variables:Record<string,unknown>}[]} */
@@ -101,11 +131,13 @@ for (const { area, name, input } of calls) {
     },
   });
   await assert.rejects(
-    area === "discovery"
-      ? discoveryPort(sdk)[name](
-          ...(name === "defer" && Array.isArray(input) ? input : [input]),
-        )
-      : sdk[area][name](input),
+    area === "probe" && Array.isArray(input)
+      ? catalogProbePort(sdk)[name](...input)
+      : area === "discovery"
+        ? discoveryPort(sdk)[name](
+            ...(name === "defer" && Array.isArray(input) ? input : [input]),
+          )
+        : sdk[area][name](input),
     "transport must return a synthetic refusal",
   );
   assert.equal(captures.length, 1);
@@ -132,6 +164,8 @@ for (const { area, name, input } of calls) {
   names.add(area + "." + name);
 }
 for (const name of [
+  "probe.check",
+  "probe.answer",
   "discovery.work",
   "discovery.submit",
   "discovery.defer",

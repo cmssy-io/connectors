@@ -94,6 +94,15 @@ v1	aaaaaaaaaaaaaaaaaaaaaaaa	bbbbbbbbbbbbbbbbbbbbbbbb	111111111111111111111111	42
 
 **Granica testów.** Transport OLX sprawdziliśmy na danych syntetycznych. Przed pilotażem potwierdź na autoryzowanym koncie sposób liczenia aktywnych ogłoszeń, format statusów, kolejność i dostęp do głębokich stron. Przy braku potwierdzenia nie przejmuj obsługi katalogu.
 
+## Sprawdzenie dostępu przed przejęciem katalogu
+
+Wymaga wersji API Cmssy z `checkCatalogProbe` i `answerCatalogProbe`. Używaj tylko za zgodą sprzedawcy. Testy wykonano na danych syntetycznych.
+
+1. Skonfiguruj oddzielną integrację, która ma przejąć katalog. Użyj wskazanego w panelu klucza z `listings:sync` i tego samego konta OLX. Jeśli skan korzystał z mapy SKU, zachowaj powiązania, wpisz ID nowej integracji w nagłówku kopii TSV i zatwierdź jej nowy skrót. Inne SKU w próbce mogą spowodować trwałą niezgodność tej próby.
+2. Skopiuj próbkę JSON z panelu. W katalogu `olx-connector` przekaż ją przez standardowe wejście, np. na macOS `pbpaste | npm run probe`. Wyczyść schowek. Nie zapisuj próbki w repozytorium ani w logach.
+3. Dla każdej z maksymalnie 16 ofert konektor sprawdza uprawnienie w Cmssy, tożsamość w OLX i szczegóły ogłoszenia. Wysyła jedną zbiorczą odpowiedź do Cmssy. Nie modyfikuje ogłoszeń ani nie przełącza konta.
+4. Po `MATCHED` lub `ALREADY_MATCHED` wróć do panelu. Po utracie odpowiedzi możesz przekazać ponownie tę samą ważną próbkę. Po `MISMATCH` polecenie kończy się kodem 1. Sprawdź różnice i mapę SKU, anuluj przygotowanie i utwórz nowy plan. Wygaśnięcie próbki nie odblokuje odrzuconego planu. Jeśli wygasła próbka bez odpowiedzi, pobierz nową.
+
 ## Przejęcie istniejących ogłoszeń - próba offline
 
 Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.

@@ -32,7 +32,10 @@ function failure(error) {
 }
 
 try {
-  console.log(JSON.stringify(await run(process.env, process.argv[2]), null, 2));
+  const result = await run(process.env, process.argv[2]);
+  console.log(JSON.stringify(result, null, 2));
+  if (process.argv[2] === "probe" && result.status === "MISMATCH")
+    process.exitCode = 1;
 } catch (error) {
   console.error(failure(error));
   process.exitCode = 1;

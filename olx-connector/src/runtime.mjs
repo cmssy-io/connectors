@@ -6,6 +6,7 @@ import { readConfig } from "../../channel-connector/src/index.mjs";
 import { createSession, sessionScope } from "./session.mjs";
 import { loginServer } from "./login.mjs";
 import { OlxError } from "./olx.mjs";
+import { answerSample, readSample } from "./catalog-probe.mjs";
 import { discoverAccount } from "./discovery.mjs";
 import { inspect } from "./connector.mjs";
 
@@ -54,8 +55,9 @@ export async function openLocalVault(env, stateRoot, now = Date.now) {
     Buffer.from(key, "base64url").toString("base64url") !== key
   )
     throw new OlxError("Set OLX_VAULT_KEY to a private 32-byte base64url key");
-  const { createVault, openSqliteCredentials } =
-    await import("../../credentials/index.mjs");
+  const { createVault, openSqliteCredentials } = await import(
+    "../../credentials/index.mjs"
+  );
   mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   const store = await openSqliteCredentials({
     filename: join(stateRoot, "credentials.sqlite"),
@@ -88,11 +90,13 @@ export async function run(
       "orders",
       "disconnect",
       "discover",
+      "probe",
     ].includes(mode)
   )
     throw new OlxError("Unknown OLX command");
   env = { ...env };
   const config = readConfig(env);
+  const sample = mode === "probe" ? await readSample(process.stdin) : null;
   if (env.OLX_ACCESS_TOKEN) {
     if (
       mode === "login" ||
@@ -103,6 +107,8 @@ export async function run(
       env.OLX_VAULT_KEY
     )
       throw new OlxError("Remove OLX_ACCESS_TOKEN before using OAuth");
+    if (sample !== null)
+      return answerSample(config, env, sample, () => env.OLX_ACCESS_TOKEN);
     if (mode === "discover")
       return discoverAccount(
         config,
@@ -113,8 +119,19 @@ export async function run(
       );
     return inspect(env, mode === "preview", fetch, mode === "orders");
   }
-  const local = await openLocalVault(env, stateRoot);
+  let local;
   try {
+    if (sample !== null)
+      return await answerSample(config, env, sample, async (valid) => {
+        local = await openLocalVault(env, stateRoot);
+        valid();
+        return createSession({
+          env,
+          config,
+          vault: local.vault,
+        }).discoveryToken(valid);
+      });
+    local = await openLocalVault(env, stateRoot);
     const session = createSession({ env, config, vault: local.vault });
     if (mode === "disconnect") {
       await session.disconnect();
@@ -141,6 +158,6 @@ export async function run(
       mode === "orders",
     );
   } finally {
-    await local.close();
+    await local?.close();
   }
 }

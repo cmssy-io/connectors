@@ -87,15 +87,27 @@ export function createSession({
       return grant.accessToken({ refresh, verify });
     },
     async discoveryToken(checkConsent) {
-      // The vault intentionally suppresses verification diagnostics. Retain
-      // only the typed backoff signal for this read, never the token or body.
+      // Restore only the local consent error or the typed backoff signal
+      // after the vault has settled the refresh.
       let throttled;
+      let expired;
+      const requireConsent = () => {
+        try {
+          checkConsent();
+        } catch (error) {
+          expired = error;
+          throw new OAuthError("NOT_SENT", "OLX read consent expired");
+        }
+      };
       try {
         const token = await grant.accessToken({
-          refresh,
+          refresh: (token) => {
+            requireConsent();
+            return refresh(token);
+          },
           verify: async (token) => {
+            requireConsent();
             try {
-              checkConsent();
               await verify(token);
             } catch (error) {
               if (error instanceof OlxRateLimit) throttled = error;
@@ -127,6 +139,12 @@ export function createSession({
         await assertActive();
         return { token, assertActive };
       } catch (error) {
+        if (
+          expired &&
+          (error?.code === "REFRESH_NOT_SENT" ||
+            error?.code === "VERIFY_FAILED")
+        )
+          throw expired;
         if (throttled && error?.code === "VERIFY_FAILED") throw throttled;
         throw error;
       }
