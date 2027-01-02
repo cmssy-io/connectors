@@ -380,3 +380,19 @@ test("cleans up an interrupted lock file before allowing a new writer", (t) => {
   assert.equal(fs.existsSync(join(dir, "journal.lock")), false);
   openJournal({ dir, scope: "s1" }).close();
 });
+
+test("late unlink error cannot let an old writer remove a replacement lock", (t) => {
+  const dir = tmp(t);
+  const old = openJournal({ dir, scope: "s1" });
+  const remove = fs.rmSync;
+  const fault = t.mock.method(fs, "rmSync", (path, options) => {
+    remove(path, options);
+    throw new Error("lost unlink confirmation");
+  });
+  assert.throws(() => old.close(), /lost unlink confirmation/);
+  fault.mock.restore();
+  const next = openJournal({ dir, scope: "s1" });
+  t.after(() => next.close());
+  old.close();
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /Another run holds/);
+});
