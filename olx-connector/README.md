@@ -105,9 +105,26 @@ Wymaga wersji API Cmssy z `checkCatalogProbe` i `answerCatalogProbe`. Używaj ty
 
 ## Przejęcie istniejących ogłoszeń - próba offline
 
-### Powiązanie w adapterze po przejęciu katalogu
+### Podgląd zatwierdzonego katalogu bez przepisywania identyfikatorów
 
-W lokalnym pilocie `createPilot` operator przekazuje zatwierdzony wiersz z aktywnego katalogu. Wiersz zawiera `workspaceId`, `integrationId`, `accountId`, `sellerId`, `assignmentRevision`, `listingId`, `externalOfferId`, `sku` z zatwierdzonej mapy oraz `fingerprint` z `discoveryOffer`. Host odpowiada za pochodzenie wiersza i decyzję operatora. Klucz integracji nie pobiera listy dostępnej tylko w panelu. Automatyczny eksport z panelu i zapis na żywym koncie nie są częścią pilota.
+Po przejęciu katalogu przez panel uruchom `createPilot` z klientem Cmssy obsługującym `execute`. Potrzebujesz administracyjnego API z polem `listing.approvedCatalogPage`, przypisanego konta, aktualnej deklaracji `READY` oraz `listings:read` i `listings:sync` na integracji i kluczu. Przy instalacji z manifestem przekaż również aktualny `approvalFingerprint` zatwierdzenia obejmującego `READ_LISTINGS`. Przy bezpośrednim kluczu pomiń to pole. W `env` ustaw zatwierdzoną [mapę SKU](#opcjonalne-dopasowanie-ogłoszeń-do-sku) dla nowej integracji.
+
+```js
+const preview = await pilot.previewApprovedCatalog({ env, approvalFingerprint });
+let result;
+do {
+  result = await preview.nextPage();
+} while (!result.done);
+console.log(result.counts);
+```
+
+Pilot pobiera cały aktywny zestaw, porównuje ogłoszenia z zatwierdzonymi danymi i ponownie sprawdza strony Cmssy. Wiele ogłoszeń może mieć to samo SKU. Kilka ogłoszeń wskazujących ten sam `listingId`, brak SKU lub zmiana ogłoszenia wymagają przeglądu (`REVIEW`). `NOT_FOUND` oznacza brak w odczycie. Podgląd niczego nie przypisuje.
+
+Pokaż operatorowi `result.items`. Pole `result.rows` zawiera wyłącznie kandydatów `READY`. Po osobnej akceptacji przekaż wybrane wiersze do [przypisania grupy](#przypisanie-grupy-z-możliwością-wznowienia). Zakończ podgląd przed przygotowaniem kolejnego katalogu. Po wycofaniu przypisania lub normalizacji poprzedniego zestawu jego strony przestają być dostępne. W razie błędu nie używaj częściowego wyniku. [Test offline](test/handoff-batch.test.mjs) pokazuje pełny przepływ.
+
+### Pojedyncze powiązanie z własnego źródła
+
+W lokalnym pilocie `createPilot` operator przekazuje zatwierdzony wiersz z aktywnego katalogu. Wiersz zawiera `workspaceId`, `integrationId`, `accountId`, `sellerId`, `assignmentRevision`, `listingId`, `externalOfferId`, `sku` z zatwierdzonej mapy oraz `fingerprint` z `discoveryOffer`. Host odpowiada za pochodzenie wiersza i decyzję operatora. Ta ścieżka przyjmuje dane od hosta. Pilot działa na symulowanym koncie.
 
 1. Wywołaj `await pilot.previewExisting(target)`. Sprawdź propozycję, w tym SKU i ID ogłoszenia. Sam odczyt niczego nie przypisuje.
 2. Dla zatwierdzonego wyboru wywołaj `await pilot.attachExisting(target, preview.approval)`. Konektor ponownie sprawdza aktualność przypisania i pobiera ogłoszenie. Przy zgodności zapisuje powiązanie lokalnie bez publikacji. Niezmienione ponowienie zwraca `false`. Konflikt wymaga przeglądu.

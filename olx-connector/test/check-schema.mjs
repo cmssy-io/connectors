@@ -11,6 +11,7 @@ import {
 import { createCommerceApi } from "@cmssy/core/commerce";
 import { catalogProbePort } from "../../channel-connector/src/catalog-probe.mjs";
 import { discoveryPort } from "../../channel-connector/src/discovery-wire.mjs";
+import { approvedPage } from "../src/approved-catalog.mjs";
 import { discoveryOffer } from "../src/discovery-offer.mjs";
 import { fixture, listing, money, since } from "../src/fixture.mjs";
 
@@ -117,6 +118,18 @@ calls.push(
     ],
   },
 );
+calls.push({
+  area: "catalog",
+  name: "approvedPage",
+  input: {
+    accountId: scanId,
+    source: { marketplace: "olx", account: "42" },
+    assignmentRevision: 1,
+    page: 1,
+    setId: "2".repeat(24),
+    approvalFingerprint: "a".repeat(64),
+  },
+});
 const names = new Set();
 for (const { area, name, input } of calls) {
   /** @type {{query:string,variables:Record<string,unknown>}[]} */
@@ -131,13 +144,15 @@ for (const { area, name, input } of calls) {
     },
   });
   await assert.rejects(
-    area === "probe" && Array.isArray(input)
-      ? catalogProbePort(sdk)[name](...input)
-      : area === "discovery"
-        ? discoveryPort(sdk)[name](
-            ...(name === "defer" && Array.isArray(input) ? input : [input]),
-          )
-        : sdk[area][name](input),
+    area === "catalog"
+      ? approvedPage(sdk, input)
+      : area === "probe" && Array.isArray(input)
+        ? catalogProbePort(sdk)[name](...input)
+        : area === "discovery"
+          ? discoveryPort(sdk)[name](
+              ...(name === "defer" && Array.isArray(input) ? input : [input]),
+            )
+          : sdk[area][name](input),
     "transport must return a synthetic refusal",
   );
   assert.equal(captures.length, 1);
@@ -164,6 +179,7 @@ for (const { area, name, input } of calls) {
   names.add(area + "." + name);
 }
 for (const name of [
+  "catalog.approvedPage",
   "probe.check",
   "probe.answer",
   "discovery.work",
