@@ -554,6 +554,7 @@ test("rebuild confirmed content after restart only when the advert matches the l
   const { w, target } = await existing(t);
   const { approval } = await w.worker.previewExisting(target);
   await w.worker.attachExisting(target, approval);
+  const beforeEdit = structuredClone(w.rows.get("701"));
   const original = w.partner.request;
   w.partner.request = async (method, path, ...args) => {
     const response = await original(method, path, ...args);
@@ -584,6 +585,29 @@ test("rebuild confirmed content after restart only when the advert matches the l
     available: () => 0,
     approveIncrease: () => false,
   });
+  // The confirmed intent survives restart, but the cached link still has the old content.
+  const staleRead = w.partner.request;
+  const updated = w.rows.get("701");
+  w.rows.set("701", beforeEdit);
+  w.partner.request = original;
+  const scan = await restarted.previewExistingBatch([target]);
+  assert.deepEqual((await scan.nextPage()).counts, { REVIEW: 1 });
+  await assert.rejects(
+    restarted.attachExisting(target, approval),
+    /handoff changed/,
+  );
+  const parcel = { externalOfferId: "701", approval };
+  await assert.rejects(
+    restarted.previewDelivery({
+      assignmentRevision: 1,
+      priceUnit: "grosz",
+      packageIds: ["small"],
+      parcels: [parcel],
+    }),
+    /delivery preview/,
+  );
+  w.rows.set("701", updated);
+  w.partner.request = staleRead;
   const end = () =>
     restarted.marketplace.apply(
       "test-end",
@@ -1000,4 +1024,18 @@ test("batch treats a seller revert after a confirmed content change as a conflic
     w.worker.attachExisting(target, approval),
     /handoff changed/,
   );
+});
+
+test("individual preview and attach capture mapping before queued work", async (t) => {
+  const { w, target } = await existing(t);
+  const buffer = { ...target };
+  const preview = w.worker.previewExisting(buffer);
+  buffer.sku = "CHANGED";
+  const { sku, approval } = await preview;
+  assert.equal(sku, target.sku);
+  buffer.sku = target.sku;
+  const attached = w.worker.attachExisting(buffer, approval);
+  buffer.sku = "CHANGED";
+  assert.equal(await attached, true);
+  assert.equal(w.worker.marketplace.binding("701").sku, target.sku);
 });

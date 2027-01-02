@@ -35,6 +35,21 @@ export function hasPendingWrite(journal, id) {
   );
 }
 
+// A confirmed PUT can outlive a stale readback. Dispatch reconciles that
+// intent against OLX before its next write. Do not trust the old link meanwhile.
+export function contentIsCurrent(journal, link) {
+  const key = pendingAdverts(journal).get(link.id);
+  if (!key) return true;
+  const decision = journal.get(key);
+  if (
+    decision?.outcome !== "SUCCEEDED" ||
+    decision.command?.operation !== "UPDATE_CONTENT"
+  )
+    return true;
+  const saved = journal.get("write:" + key).link;
+  return saved.approval !== link.approval || saved.content === link.content;
+}
+
 function check(condition) {
   if (!condition) throw new OlxError("OLX handoff changed or unavailable");
 }
@@ -155,7 +170,10 @@ export function createHandoff({
     // Successful content updates keep the original approval. A seller can
     // restore an older version without matching our last confirmed write.
     if (previous.approval === approval)
-      return previous.content === link.content ? "ALREADY_ATTACHED" : "REVIEW";
+      return previous.content === link.content &&
+        contentIsCurrent(journal, previous)
+        ? "ALREADY_ATTACHED"
+        : "REVIEW";
     // Re-consent after reassignment cannot repurpose another product or
     // sidestep the unresolved result of a previous write.
     return previous.approval &&

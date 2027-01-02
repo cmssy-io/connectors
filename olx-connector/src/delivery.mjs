@@ -1,7 +1,7 @@
 // @ts-check
 import { digest } from "../../channel-connector/src/config.mjs";
 import { editable } from "./adverts.mjs";
-import { hasPendingWrite } from "./handoff.mjs";
+import { contentIsCurrent, hasPendingWrite } from "./handoff.mjs";
 import { fixedPrice, identifier, isInactive, OlxError } from "./olx.mjs";
 
 import { assignedReader, MAX_ROWS, previewPages } from "./preview-pages.mjs";
@@ -136,7 +136,8 @@ export async function previewDelivery(
         link?.approval === approval &&
         link.id === id &&
         link.assignmentRevision === assignmentRevision &&
-        !hasPendingWrite(journal, id),
+        !hasPendingWrite(journal, id) &&
+        contentIsCurrent(journal, link),
     );
     return link;
   }
