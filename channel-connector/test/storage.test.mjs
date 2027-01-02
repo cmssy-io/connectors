@@ -22,6 +22,10 @@ test("keeps the last entry of every key across a restart", (t) => {
   first.close();
   const second = openJournal({ dir, scope: "s1" });
   t.after(() => second.close());
+  assert.throws(() => first.get("a"), /reopen/);
+  assert.throws(() => first.put("b", {}), /reopen/);
+  first.close();
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /Another run holds/);
   assert.deepEqual(second.entries(), [
     ["a", { state: "CLAIMED" }],
     ["b", { state: "DONE" }],
@@ -258,4 +262,121 @@ test("failed directory sync never rolls back a visible rename", async (t) => {
   const reopened = openMarketplace({ dir, scope: "s1" });
   assert.equal((await reopened.result("original"))?.externalOfferId, "offer-1");
   assert.equal((await reopened.result("next"))?.externalOfferId, "offer-2");
+});
+
+for (const failure of ["partial write", "lost sync"]) {
+  test("journal requires reopen after " + failure, (t) => {
+    const dir = tmp(t);
+    const journal = openJournal({ dir, scope: "s1" });
+    journal.put("a", { state: "DONE" });
+    const fault = failure === "partial write"
+      ? t.mock.method(fs, "writeFileSync", (fd, data) => {
+          fs.writeSync(fd, data.slice(0, 12));
+          throw new Error("ENOSPC");
+        })
+      : t.mock.method(fs, "fsyncSync", () => { throw new Error("EIO"); });
+    assert.throws(() => journal.put("b", { state: "DONE" }), /ENOSPC|EIO/);
+    fault.mock.restore();
+    const before = fs.readFileSync(file(dir));
+    assert.throws(() => journal.get("b"), (error) =>
+      /reopen/.test(error.message) && error.cause.message === (failure === "partial write" ? "ENOSPC" : "EIO"));
+    assert.throws(() => journal.entries(), /reopen/);
+    assert.throws(() => journal.put("b", { state: "REVIEW" }), /reopen/);
+    assert.deepEqual(fs.readFileSync(file(dir)), before);
+    journal.close();
+    const next = openJournal({ dir, scope: "s1" });
+    assert.throws(() => journal.put("a", {}), /reopen/);
+    assert.deepEqual(next.get("a"), { state: "DONE" });
+    assert.deepEqual(next.get("b"), failure === "partial write" ? undefined : { state: "DONE" });
+    next.put("c", { state: "DONE" });
+    next.close();
+    const replay = openJournal({ dir, scope: "s1" });
+    assert.deepEqual(replay.get("c"), { state: "DONE" });
+    replay.close();
+  });
+}
+
+test("reopens large journals in chunks across multibyte and partial lines", (t) => {
+  const dir = tmp(t);
+  const scope = "s1";
+  const first = openJournal({ dir, scope });
+  const title = "Żółć🎁".repeat(22000);
+  first.put("item", { title });
+  first.put("another", { state: "DONE" });
+  first.close();
+  const length = fs.statSync(file(dir)).size;
+  fs.appendFileSync(file(dir), Buffer.from([123, 34, 240, 159]));
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (path, ...args) => {
+    assert.notEqual(path, file(dir), "Do not decode the entire journal at once");
+    return read(path, ...args);
+  });
+  const preview = openJournal({ dir, scope, readOnly: true });
+  assert.equal(preview.get("item").title, title);
+  assert.equal(fs.statSync(file(dir)).size, length + 4);
+  const reopened = openJournal({ dir, scope });
+  t.after(() => reopened.close());
+  assert.equal(fs.statSync(file(dir)).size, length);
+  assert.deepEqual(reopened.entries(), [["item", { title }], ["another", { state: "DONE" }]]);
+});
+
+test("failed journal close releases the lock and cannot close its successor", (t) => {
+  const dir = tmp(t);
+  const old = openJournal({ dir, scope: "s1" });
+  const close = fs.closeSync;
+  const fault = t.mock.method(fs, "closeSync", (fd) => {
+    close(fd);
+    throw new Error("close EIO");
+  });
+  assert.throws(() => old.close(), /close EIO/);
+  fault.mock.restore();
+  const next = openJournal({ dir, scope: "s1" });
+  t.after(() => next.close());
+  old.close();
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /Another run holds/);
+});
+
+test("releases the lock when initialization and cleanup both fail", (t) => {
+  const dir = tmp(t);
+  const close = fs.closeSync;
+  let failed;
+  const syncFault = t.mock.method(fs, "fsyncSync", (fd) => {
+    failed = fd;
+    throw new Error("sync EIO");
+  });
+  const closeFault = t.mock.method(fs, "closeSync", (fd) => {
+    close(fd);
+    if (fd === failed) throw new Error("close EIO");
+  });
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /EIO/);
+  syncFault.mock.restore();
+  closeFault.mock.restore();
+  assert.equal(fs.existsSync(join(dir, "journal.lock")), false);
+  openJournal({ dir, scope: "s1" }).close();
+});
+
+test("failed lock removal can be retried without closing a later writer", (t) => {
+  const dir = tmp(t);
+  const old = openJournal({ dir, scope: "s1" });
+  const fault = t.mock.method(fs, "rmSync", () => { throw new Error("rm EIO"); });
+  assert.throws(() => old.close(), /rm EIO/);
+  fault.mock.restore();
+  old.close();
+  const next = openJournal({ dir, scope: "s1" });
+  old.close();
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /Another run holds/);
+  next.close();
+});
+
+test("cleans up an interrupted lock file before allowing a new writer", (t) => {
+  const dir = tmp(t);
+  const close = fs.closeSync;
+  const fault = t.mock.method(fs, "closeSync", (fd) => {
+    close(fd);
+    throw new Error("lock close EIO");
+  });
+  assert.throws(() => openJournal({ dir, scope: "s1" }), /lock close EIO/);
+  fault.mock.restore();
+  assert.equal(fs.existsSync(join(dir, "journal.lock")), false);
+  openJournal({ dir, scope: "s1" }).close();
 });
