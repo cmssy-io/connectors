@@ -377,6 +377,9 @@ test("equivalent settings preserve progress and a different carrier invalidates 
   const { shipping, categories, price } = mock.settings;
   mock.settings = { shipping: shipping.reverse(), price, categories };
   assert.deepEqual((await session.nextPage()).counts, { MATCH: 1 });
+  const lighter = await start();
+  shipping[0].parcel_options[0].weight--;
+  await assert.rejects(lighter.nextPage(), /delivery preview/);
   const changed = await start();
   shipping[0].id = "other carrier";
   await assert.rejects(changed.nextPage(), /delivery preview/);
@@ -430,6 +433,7 @@ test("only an explicit provider grant passes, including exact lower price and co
   const { start, w, input } = await setup(t, 7);
   w.rows.get("701").delivery_change_allowed = false;
   delete w.rows.get("702").delivery_change_allowed;
+  w.rows.get("705").delivery_change_allowed = "false";
   w.rows.get("703").price.value = 1;
   w.rows.get("704").delivery_change_allowed = false;
   delete input.parcels[6].dimension;
@@ -440,7 +444,7 @@ test("only an explicit provider grant passes, including exact lower price and co
       "REVIEW",
       "MATCH",
       "ALREADY_ENABLED",
-      "CATEGORY",
+      "REVIEW",
       "REVIEW",
       "DIMENSIONS",
     ],
