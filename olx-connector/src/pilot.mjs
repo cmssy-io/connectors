@@ -20,6 +20,7 @@ export function createPilot({
   clock = () => new Date(),
   policy,
   approveIncrease,
+  visibilityEvidence = undefined,
   listingsOnly = false,
 }) {
   const identity = partner.identity();
@@ -60,6 +61,7 @@ export function createPilot({
   });
   const market = createMarketplace({
     assigned: handoff.assigned,
+    visibilityEvidence: listingsOnly ? undefined : visibilityEvidence,
     partner,
     journal,
     profile: { ...profile, scope },
@@ -193,6 +195,7 @@ export function createPilot({
         if (!row) return;
         journal.put("seen:" + id, {
           state: row.state,
+          ...(row.reason && { reason: row.reason }),
           price: row.price,
           quantity: row.quantity,
           version: row.version,

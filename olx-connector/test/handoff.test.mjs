@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPilotPartner, OlxRateLimit } from "../src/olx.mjs";
-import { createBody } from "../src/adverts.mjs";
 import { discoveryOffer } from "../src/discovery-offer.mjs";
 import {
   createFakeCmssy,
@@ -12,54 +11,7 @@ import {
 } from "../../channel-connector/src/index.mjs";
 import { hasPendingWrite } from "../src/handoff.mjs";
 import { createPilot } from "../src/pilot.mjs";
-import { fixture, listing, money, profile, since } from "../src/fixture.mjs";
-
-async function existing(
-  t,
-  externalId = "merchant-reference",
-  listingsOnly = false,
-) {
-  const w = fixture({ listingsOnly });
-  t.after(w.close);
-  await w.worker.cycle(since);
-  w.operator.requestSchema("123");
-  await w.worker.cycle(since);
-  // Only the operator's side has a binding when catalog handoff completes.
-  const row = {
-    ...createBody({ ...listing, media: [] }, profile, externalId, 5),
-    id: 701,
-    status: "active",
-  };
-  if (externalId === null) delete row.external_id;
-  w.rows.set("701", row);
-  const listingId = w.operator.createListing(listing);
-  const offer = discoveryOffer(row, since);
-  w.operator.edit(listingId, {
-    price: null,
-    observedState: "ACTIVE",
-    bindings: [
-      {
-        namespace: "adverts",
-        externalOfferId: "701",
-        validFrom: 0,
-        validTo: null,
-      },
-    ],
-  });
-  const { workspaceId, integrationId, accountId } = w.config;
-  const target = {
-    workspaceId,
-    integrationId,
-    accountId,
-    sellerId: "42",
-    listingId,
-    externalOfferId: "701",
-    sku: listing.sku,
-    fingerprint: offer.fingerprint,
-    assignmentRevision: 1,
-  };
-  return { w, target };
-}
+import { existing, listing, money, profile, since } from "../src/fixture.mjs";
 
 test("a handed-off advert survives lost price acknowledgement, content, zero and end without republishing", async (t) => {
   const { w, target } = await existing(t);

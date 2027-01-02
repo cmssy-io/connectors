@@ -94,12 +94,25 @@ export function createPilotPartner(options) {
   return partner(options, true);
 }
 
-function partner({ token, sellerId, transport = fetch }, pilot = false) {
+function partner(
+  { token, sellerId, transport = fetch, conditionalTransport = undefined },
+  pilot = false,
+) {
+  // Synthetic compare-and-apply, never a header or field on the OLX wire.
+  const conditional =
+    pilot &&
+    typeof conditionalTransport === "function" &&
+    conditionalTransport !== fetch;
   const account = identifier(sellerId);
   if (typeof token !== "string" || !/^[\x21-\x7e]+$/.test(token))
     throw new OlxError("Set OLX_ACCESS_TOKEN");
 
-  async function get(path, method = "GET", body = undefined) {
+  async function get(
+    path,
+    method = "GET",
+    body = undefined,
+    expected = undefined,
+  ) {
     if (
       !/^(users\/me|delivery\/settings|adverts(?:\/[1-9]\d*(?:\/commands)?)?|orders\/[a-f0-9-]+|status\/(?:orders|adverts))(?:\?[^#]*)?$/.test(
         path,
@@ -116,7 +129,15 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
 
     try {
       const origin = pilot ? "https://olx.invalid/api/partner/" : API;
-      const response = await transport(origin + path, {
+      const send =
+        expected === undefined
+          ? transport
+          : (url, init) => {
+              if (!conditional)
+                throw new OlxError("Conditional OLX write unavailable");
+              return conditionalTransport(url, init, expected);
+            };
+      const response = await send(origin + path, {
         method,
         ...(body && { body: JSON.stringify(body) }),
         redirect: "error",
@@ -128,12 +149,11 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
           Accept: "application/json",
         },
       });
-      if (
-        method === "POST" &&
-        path.endsWith("/commands") &&
-        response.status === 204
-      )
-        return null;
+      if (method === "POST" && path.endsWith("/commands")) {
+        if (response.status === 204) return null;
+        if (response.ok)
+          throw new OlxError("Unexpected OLX command acknowledgement");
+      }
       if (
         response.status !== 200 &&
         !(method === "POST" && response.status === 201)
@@ -200,10 +220,19 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
 
   return {
     verifySeller,
-    request: async (method, path, body = undefined, beforeSend = () => {}) => {
+    conditional,
+    request: async (
+      method,
+      path,
+      body = undefined,
+      beforeSend = () => {},
+      condition = undefined,
+    ) => {
       await verifySeller();
       await beforeSend();
-      return get(path, method, body);
+      // No yield between the synchronous stock check, journal and synthetic CAS.
+      condition?.commit();
+      return get(path, method, body, condition?.expected);
     },
     scan,
     identity: () => ({ marketplace: "olx", account, namespace: "adverts" }),

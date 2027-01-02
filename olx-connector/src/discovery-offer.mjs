@@ -8,7 +8,7 @@ const ISO =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/;
 
 // Strict, calendar-valid ISO timestamp -> normalized UTC ISO string, else null.
-function isoInstant(value) {
+export function isoInstant(value) {
   if (typeof value !== "string") return null;
   const m = ISO.exec(value);
   if (!m) return null;
