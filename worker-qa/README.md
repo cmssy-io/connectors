@@ -29,3 +29,45 @@ Cmssy Connectors maintainers own promotion, cost, health checks and rollback. Us
 Collect complete worker JSON lines from both processes outside the containers. Keep Render deployment metadata and the plain QA build line separately. Pass the parsed array to `observe(events)` from `observer.mjs`. Compare timestamps only with synchronized clocks and preserve input order for ties. Missing events or a deployment without observed overlap are inconclusive. The forced IPC test holds the first simulated effect before acknowledgement while a second process picks up the same task. A separate SIGKILL test measures an unacknowledged effect after replacement.
 
 Duplicate effects from isolated fake stores demonstrate the risk of replay. They do not measure duplicates at a real marketplace. Live writes stay blocked until shared durable state, single-writer fencing and reconciliation of uncertain outcomes are verified.
+
+### Checking a 72-hour observation window
+
+Use the external observer on one isolated installation at a time. Select a fixed
+72-hour UTC interval **before** the run. Export complete JSON events for that
+interval, including stops, in original order for timestamp ties. Obtain the
+build fingerprint, process lifetimes and export time independently from the host.
+Include silent processes. Clip lifetimes to the interval, excluding processes
+and their events if the clipped lifetime has zero duration. Use ISO UTC with
+milliseconds throughout. A process ID identifies one launch.
+
+From the repository root, with the two private input files outside the checkout:
+
+```sh
+node --input-type=module - /path/to/window.json /path/to/events.jsonl <<'JS'
+import { readFileSync } from "node:fs";
+import { heartbeatCoverage } from "./worker-qa/observer.mjs";
+const [metadata, log] = process.argv.slice(2);
+const window = JSON.parse(readFileSync(metadata, "utf8"));
+const lines = readFileSync(log, "utf8").trim();
+const events = lines ? lines.split(/\r?\n/).map(line => JSON.parse(line)) : [];
+console.log(JSON.stringify(heartbeatCoverage(events, window)));
+JS
+```
+
+The metadata object contains `start`, `end`, `observedAt` (export time), `build`
+(the approved 64-character lowercase hex fingerprint) and `processes`. Each
+process supplies `processId`, its observed `build`, and the clipped `from` and
+`to` times. Keep all raw logs, inputs and parsing errors private.
+
+Inspect every gap of at least three minutes, including silence at either edge.
+Check `silentProcesses`, `uncoveredMs` and `overlapMs` separately. A short
+restart can interrupt operation without crossing the heartbeat threshold.
+A clean stop ends availability. Host overlap continues until process exit.
+For a separate `observe` analysis of in-flight tasks after a forced exit, add
+a stop at the host-confirmed exit if stdout has none. Keep the original export
+and flag the inferred stop in the review. Missing exit evidence is inconclusive.
+Investigate any interruption, overlap or missing evidence before proceeding.
+The observer trusts the supplied metadata. It cannot verify the wall clock,
+the Mac shutdown, who ran the worker or whether any orders were imported.
+Reconcile marketplace events, receipts, reports and all 12 stock mappings
+independently. The offline worker only exercises synthetic operations.
