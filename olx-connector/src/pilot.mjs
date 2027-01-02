@@ -270,6 +270,9 @@ export function createPilot({
     previewDelivery: serialize((input) =>
       previewDelivery({ partner, journal, handoff, serialize }, input),
     ),
+    // Capture primitive inputs now. Only nextPage touches the partner or journal.
+    previewExistingBatch: async (targets) =>
+      handoff.previewExistingBatch(targets, serialize),
     previewExisting: serialize(handoff.previewExisting),
     attachExisting: serialize(handoff.attachExisting),
     acknowledgeCancellation: serialize(acknowledgeCancellation),

@@ -4,8 +4,8 @@ import { editable } from "./adverts.mjs";
 import { hasPendingWrite } from "./handoff.mjs";
 import { fixedPrice, identifier, isInactive, OlxError } from "./olx.mjs";
 
-const MAX_ROWS = 250_000;
-const PAGE_SIZE = 50;
+import { assignedReader, MAX_ROWS, previewPages } from "./preview-pages.mjs";
+
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const text = (value) =>
   typeof value === "string" && value.length > 0 && value.trim() === value;
@@ -151,77 +151,31 @@ export async function previewDelivery(
       dimension: { x, y, z },
     });
   }
-  const total = selection.size;
-  const assigned = () => handoff.assigned(assignmentRevision);
-  const read = async (path) => {
-    await assigned();
-    const result = await partner.request("GET", path, undefined, assigned);
-    await assigned();
-    return result;
-  };
+  const read = assignedReader(partner, () =>
+    handoff.assigned(assignmentRevision),
+  );
   const settings = await read("delivery/settings");
   const rules = constraints(settings, ids);
-  const codes = new Map();
-  const seen = new Set();
-  let finished = false;
-
-  async function nextPage() {
-    requireValid(!finished);
-    const limit = Math.min(PAGE_SIZE, MAX_ROWS + 1 - seen.size);
-    const { data } =
-      (await read("adverts?offset=" + seen.size + "&limit=" + limit)) ?? {};
-    requireValid(
-      Array.isArray(data) &&
-        data.length <= limit &&
-        seen.size + data.length <= MAX_ROWS,
-    );
-    // Keep progress unchanged on a failed page, including a rate-limited final check.
-    const page = new Set();
-    const batch = new Map();
-    for (const row of data) {
-      const id = identifier(row?.id);
-      requireValid(!seen.has(id) && !page.has(id) && text(row.status));
-      page.add(id);
-      const item = selection.get(id);
-      if (item) batch.set(id, classify(row, item, rules));
-    }
-    if (page.size && codes.size + batch.size < total) {
-      for (const id of page) seen.add(id);
-      for (const [id, code] of batch) codes.set(id, code);
-      return { done: false, checked: codes.size, total };
-    }
-    requireValid(
-      constraints(await read("delivery/settings"), ids).pin === rules.pin,
-    );
-    const counts = {};
-    const items = [];
-    for (const [externalOfferId, item] of selection) {
-      const link = current(externalOfferId, item.link.approval);
-      requireValid(link.content === item.link.content);
-      const code =
-        batch.get(externalOfferId) ?? codes.get(externalOfferId) ?? "NOT_FOUND";
-      counts[code] = (counts[code] ?? 0) + 1;
-      items.push({ externalOfferId, code });
-    }
-    finished = true;
-    return {
-      done: true,
-      checked: codes.size + batch.size,
-      total,
-      costMinor: null,
-      counts,
-      items,
-    };
-  }
-  // A queued double click must not retry a throttled page automatically.
-  const advance = serialize(nextPage);
-  let pending;
-  return {
-    nextPage() {
-      pending ??= advance().finally(() => {
-        pending = undefined;
-      });
-      return pending;
+  return previewPages({
+    selection,
+    read,
+    serialize,
+    requireValid,
+    inspect: (row, item) => classify(row, item, rules),
+    async complete(result) {
+      requireValid(
+        constraints(await read("delivery/settings"), ids).pin === rules.pin,
+      );
+      const counts = {};
+      const items = [];
+      for (const [externalOfferId, item] of selection) {
+        const link = current(externalOfferId, item.link.approval);
+        requireValid(link.content === item.link.content);
+        const code = result(externalOfferId) ?? "NOT_FOUND";
+        counts[code] = (counts[code] ?? 0) + 1;
+        items.push({ externalOfferId, code });
+      }
+      return { costMinor: null, counts, items };
     },
-  };
+  });
 }

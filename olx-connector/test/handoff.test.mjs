@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createPilotPartner, OlxRateLimit } from "../src/olx.mjs";
 import { createBody } from "../src/adverts.mjs";
 import { discoveryOffer } from "../src/discovery-offer.mjs";
 import {
@@ -667,4 +668,336 @@ test("recheck the claim after the last provider read", async (t) => {
   assert.equal((await w.command(target.listingId, "END")).outcome, "REJECTED");
   assert.equal(reads, 3);
   assert.deepEqual(w.writes, []);
+});
+
+test("batch preview approval equals the individual one and never attaches", async (t) => {
+  const { w, target } = await existing(t);
+  const single = await w.worker.previewExisting(target);
+  const progress = await w.worker.previewExistingBatch([target]);
+  const page = await progress.nextPage();
+  assert.equal(page.done, true);
+  assert.equal(page.checked, 1);
+  assert.equal(page.total, 1);
+  assert.deepEqual(page.items, [
+    {
+      externalOfferId: "701",
+      listingId: target.listingId,
+      sku: target.sku,
+      code: "READY",
+      approval: single.approval,
+    },
+  ]);
+  assert.equal(
+    w.worker.marketplace.binding("701"),
+    undefined,
+    "Preview must not attach",
+  );
+  assert.equal(w.journal.get("advert:701"), undefined);
+  assert.deepEqual(w.writes, []);
+  assert.equal(
+    await w.worker.attachExisting(target, page.items[0].approval),
+    true,
+    "Explicit attach is still required and works",
+  );
+  assert.ok(w.worker.marketplace.binding("701"));
+  assert.deepEqual(w.writes, []);
+});
+
+test("advert edited after the batch scan fails attach with the scanned approval", async (t) => {
+  const { w, target } = await existing(t);
+  const progress = await w.worker.previewExistingBatch([target]);
+  const { items } = await progress.nextPage();
+  assert.equal(items[0].code, "READY");
+  w.rows.get("701").description = "Edited by seller after scan";
+  await assert.rejects(
+    w.worker.attachExisting(target, items[0].approval),
+    /OLX/,
+    "Stale scan approval must be refused",
+  );
+  assert.equal(w.worker.marketplace.binding("701"), undefined);
+  assert.equal(w.journal.get("advert:701"), undefined);
+  assert.deepEqual(w.writes, []);
+});
+
+test("batch rejects one listingId mapped to two external ids before any IO", async (t) => {
+  const { w, target } = await existing(t);
+  let calls = 0;
+  const read = w.cmssy.listings.effectiveCapabilities;
+  w.cmssy.listings.effectiveCapabilities = (...args) => {
+    calls++;
+    return read(...args);
+  };
+  const twin = { ...target, externalOfferId: "702" };
+  await assert.rejects(async () => {
+    const progress = await w.worker.previewExistingBatch([target, twin]);
+    await progress.nextPage();
+  }, /OLX/);
+  assert.equal(calls, 0, "Duplicate listingId must fail before any request");
+  assert.equal(w.worker.marketplace.binding("701"), undefined);
+  assert.equal(w.worker.marketplace.binding("702"), undefined);
+  assert.deepEqual(w.writes, []);
+});
+
+function nextTarget(target, id) {
+  return {
+    ...target,
+    listingId: id.toString(16).padStart(24, "0"),
+    externalOfferId: String(id),
+  };
+}
+
+test("batch rejects mixed assignments, foreign targets and repeated adverts before reading", async (t) => {
+  const { w, target } = await existing(t);
+  let calls = 0;
+  const read = w.cmssy.listings.effectiveCapabilities;
+  w.cmssy.listings.effectiveCapabilities = (input) => {
+    calls++;
+    return read(input);
+  };
+  const other = nextTarget(target, 702);
+  for (const change of [
+    { workspaceId: "f".repeat(24) },
+    { integrationId: "f".repeat(24) },
+    { accountId: "f".repeat(24) },
+    { sellerId: "43" },
+    { externalOfferId: "701" },
+    { assignmentRevision: 2 },
+    { sku: " SKU" },
+    { fingerprint: null },
+  ]) {
+    await assert.rejects(
+      w.worker.previewExistingBatch([target, { ...other, ...change }]),
+      /handoff changed/,
+    );
+  }
+  await assert.rejects(w.worker.previewExistingBatch([]), /handoff changed/);
+  assert.equal(calls, 0);
+});
+
+test("batch reports only matching approvals in input order and checks bindings at completion", async (t) => {
+  const { w, target } = await existing(t);
+  const stale = nextTarget(target, 702);
+  const conflict = nextTarget(target, 703);
+  const missing = nextTarget(target, 704);
+  const row = w.rows.get("701");
+  w.rows.set("702", { ...row, id: 702 });
+  const third = { ...row, id: 703 };
+  w.rows.set("703", third);
+  conflict.fingerprint = discoveryOffer(third, since).fingerprint;
+  const session = await w.worker.previewExistingBatch([
+    missing,
+    stale,
+    target,
+    conflict,
+  ]);
+  target.sku = "CHANGED";
+  const first = session.nextPage();
+  assert.equal(first, session.nextPage());
+  assert.deepEqual(await first, { done: false, checked: 3, total: 4 });
+  const original = { ...target, sku: listing.sku };
+  const { approval } = await w.worker.previewExisting(original);
+  await w.worker.attachExisting(original, approval);
+  const other = { ...conflict, sku: "OTHER" };
+  await w.worker.attachExisting(
+    other,
+    (await w.worker.previewExisting(other)).approval,
+  );
+  const result = await session.nextPage();
+  assert.deepEqual(result.counts, {
+    NOT_FOUND: 1,
+    REVIEW: 2,
+    ALREADY_ATTACHED: 1,
+  });
+  assert.deepEqual(result.items, [
+    {
+      externalOfferId: "704",
+      listingId: missing.listingId,
+      sku: missing.sku,
+      code: "NOT_FOUND",
+    },
+    {
+      externalOfferId: "702",
+      listingId: stale.listingId,
+      sku: stale.sku,
+      code: "REVIEW",
+    },
+    {
+      externalOfferId: "701",
+      listingId: original.listingId,
+      sku: original.sku,
+      code: "ALREADY_ATTACHED",
+      approval,
+    },
+    {
+      externalOfferId: "703",
+      listingId: conflict.listingId,
+      sku: conflict.sku,
+      code: "REVIEW",
+    },
+  ]);
+  await assert.rejects(session.nextPage(), /handoff changed/);
+  assert.deepEqual(w.writes, []);
+});
+
+test("batch withholds approvals on seller change between pages", async (t) => {
+  const { w, target } = await existing(t);
+  const scan = await w.worker.previewExistingBatch([
+    target,
+    nextTarget(target, 702),
+  ]);
+  assert.deepEqual(await scan.nextPage(), {
+    done: false,
+    checked: 1,
+    total: 2,
+  });
+  w.flags.seller = 43;
+  await assert.rejects(scan.nextPage(), /seller mismatch/);
+  w.flags.seller = 42;
+  assert.equal(w.journal.get("advert:701"), undefined);
+  assert.deepEqual(w.writes, []);
+});
+
+test("batch withholds approval for an unresolved write even on a previously attached row", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  const { pendingAdverts } = await import("../src/handoff.mjs");
+  w.journal.put("write:unknown", { link: w.journal.get("advert:701") });
+  pendingAdverts(w.journal).set("701", "unknown");
+  const session = await w.worker.previewExistingBatch([target]);
+  const result = await session.nextPage();
+  assert.deepEqual(result.items, [
+    {
+      externalOfferId: "701",
+      sku: target.sku,
+      listingId: target.listingId,
+      code: "REVIEW",
+    },
+  ]);
+});
+
+test("batch captures targets on invocation and reads only list pages across a throttle", async (t) => {
+  const { w, target } = await existing(t);
+
+  const row = w.rows.get("701");
+  const rows = Array.from({ length: 51 }, (_, index) => ({
+    ...row,
+    id: 701 + index,
+  }));
+  const last = nextTarget(target, 751);
+  last.fingerprint = discoveryOffer(rows[50], since).fingerprint;
+  const calls = [];
+  let throttled = false;
+  w.partner.request = createPilotPartner({
+    token: "fixture",
+    sellerId: "42",
+    transport: async (url, init) => {
+      const u = new URL(url);
+      const path = u.pathname.split("/partner/")[1] + u.search;
+      calls.push([init.method, path]);
+      if (path === "users/me") return Response.json({ id: 42 });
+      if (!throttled && u.searchParams.get("offset") === "50") {
+        throttled = true;
+        return new Response(null, {
+          status: 429,
+          headers: { "retry-after": "31" },
+        });
+      }
+      const offset = Number(u.searchParams.get("offset"));
+      return Response.json({ data: rows.slice(offset, offset + 50) });
+    },
+  }).request;
+  const submitted = w.worker.previewExistingBatch([last, target]);
+  last.sku = "EDITED";
+  const progress = await submitted;
+  assert.deepEqual(await progress.nextPage(), {
+    done: false,
+    checked: 1,
+    total: 2,
+  });
+  await assert.rejects(
+    progress.nextPage(),
+    (e) => e instanceof OlxRateLimit && e.retryAfter === "31",
+  );
+  const final = await progress.nextPage();
+  assert.deepEqual(final.counts, { READY: 2 });
+  assert.deepEqual(
+    final.items.map(({ externalOfferId, sku }) => [externalOfferId, sku]),
+    [
+      ["751", target.sku],
+      ["701", target.sku],
+    ],
+  );
+  assert.deepEqual(
+    calls,
+    [0, 50, 50].flatMap((offset) => [
+      ["GET", "users/me"],
+      ["GET", "adverts?offset=" + offset + "&limit=50"],
+    ]),
+  );
+});
+
+test("batch and single reads stop at every reassignment check", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+
+  const calls = [];
+  const read = w.cmssy.listings.effectiveCapabilities;
+  w.partner.request = createPilotPartner({
+    token: "fixture",
+    sellerId: "42",
+    transport: async (url) => {
+      const path = new URL(url).pathname.split("/partner/")[1];
+      calls.push(path);
+      if (path === "users/me") return Response.json({ id: 42 });
+      const row = w.rows.get("701");
+      return Response.json({ data: path === "adverts" ? [row] : row });
+    },
+  }).request;
+  const scan = await w.worker.previewExistingBatch([target]);
+  for (const { path, run } of [
+    { path: "adverts", run: () => scan.nextPage() },
+    { path: "adverts/701", run: () => w.worker.previewExisting(target) },
+    {
+      path: "adverts/701",
+      run: () => w.worker.attachExisting(target, approval),
+    },
+  ]) {
+    for (const fence of [1, 2, 3]) {
+      calls.length = 0;
+      let checks = 0;
+      w.cmssy.listings.effectiveCapabilities = async (input) => ({
+        ...(await read(input)),
+        assignmentRevision: ++checks === fence ? 2 : 1,
+      });
+      await assert.rejects(run(), /handoff changed/);
+      assert.deepEqual(calls, ["users/me", path].slice(0, fence - 1));
+      assert.equal(w.journal.get("advert:701"), undefined);
+    }
+  }
+});
+
+test("batch treats a seller revert after a confirmed content change as a conflict", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  const original = structuredClone(w.rows.get("701"));
+  w.operator.edit(target.listingId, {
+    title: "Updated by operator",
+    price: null,
+  });
+  assert.equal(
+    (await w.command(target.listingId, "UPDATE_CONTENT")).outcome,
+    "SUCCEEDED",
+  );
+  assert.equal(w.rows.get("701").title, "Updated by operator");
+  w.rows.set("701", original);
+  const result = await (
+    await w.worker.previewExistingBatch([target])
+  ).nextPage();
+  assert.deepEqual(result.counts, { REVIEW: 1 });
+  await assert.rejects(
+    w.worker.attachExisting(target, approval),
+    /handoff changed/,
+  );
 });

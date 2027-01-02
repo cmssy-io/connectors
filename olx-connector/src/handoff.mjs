@@ -1,5 +1,6 @@
 // @ts-check
 import { digest } from "../../channel-connector/src/config.mjs";
+import { assignedReader, MAX_ROWS, previewPages } from "./preview-pages.mjs";
 import { editable, readManaged } from "./adverts.mjs";
 import { discoveryOffer } from "./discovery-offer.mjs";
 import { identifier, OlxError } from "./olx.mjs";
@@ -66,7 +67,7 @@ export function createHandoff({
     return true;
   }
 
-  async function inspect({
+  function validateTarget({
     workspaceId: workspace,
     integrationId: integration,
     accountId: account,
@@ -90,6 +91,8 @@ export function createHandoff({
         identifier(id) === id &&
         Number.isSafeInteger(assignmentRevision) &&
         assignmentRevision > 0 &&
+        typeof fingerprint === "string" &&
+        /^[a-f0-9]{64}$/.test(fingerprint) &&
         typeof listingId === "string" &&
         /^[a-f0-9]{24}$/.test(listingId) &&
         typeof sku === "string" &&
@@ -99,8 +102,13 @@ export function createHandoff({
         sku === sku.normalize("NFC") &&
         !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(sku),
     );
-    await assigned(assignmentRevision);
-    const row = (await partner.request("GET", "adverts/" + id))?.data;
+    return { id, sku, listingId, assignmentRevision, fingerprint };
+  }
+
+  function snapshot(
+    row,
+    { id, sku, listingId, assignmentRevision, fingerprint },
+  ) {
     const offer = discoveryOffer(row, clock().toISOString());
     check(
       offer.externalOfferId === id &&
@@ -125,8 +133,15 @@ export function createHandoff({
       fingerprint,
       seen.version,
     ]);
-    await assigned(assignmentRevision);
     return { link, approval, seen };
+  }
+
+  async function inspect(input) {
+    const target = validateTarget(input ?? {});
+    const read = assignedReader(partner, () =>
+      assigned(target.assignmentRevision),
+    );
+    return snapshot((await read("adverts/" + target.id))?.data, target);
   }
 
   async function previewExisting(input) {
@@ -134,26 +149,90 @@ export function createHandoff({
     return { approval, ...seen };
   }
 
+  function attachmentStatus({ link, approval }) {
+    const previous = journal.get("advert:" + link.id);
+    if (!previous) return "READY";
+    // Successful content updates keep the original approval. A seller can
+    // restore an older version without matching our last confirmed write.
+    if (previous.approval === approval)
+      return previous.content === link.content ? "ALREADY_ATTACHED" : "REVIEW";
+    // Re-consent after reassignment cannot repurpose another product or
+    // sidestep the unresolved result of a previous write.
+    return previous.approval &&
+      previous.assignmentRevision < link.assignmentRevision &&
+      previous.listingId === link.listingId &&
+      previous.sku === link.sku &&
+      previous.reference === link.reference &&
+      !hasPendingWrite(journal, link.id)
+      ? "READY"
+      : "REVIEW";
+  }
+
+  function batchResult(candidate) {
+    if (candidate === undefined) return { code: "NOT_FOUND" };
+    if (!candidate || hasPendingWrite(journal, candidate.link.id))
+      return { code: "REVIEW" };
+    const code = attachmentStatus(candidate);
+    return code === "REVIEW"
+      ? { code }
+      : { code, approval: candidate.approval };
+  }
+
+  // Never infer a product from the seller reference. The host supplies the
+  // reviewed targets, and attachExisting still re-reads each exact advert.
+  function previewExistingBatch(targets, serialize) {
+    check(
+      Array.isArray(targets) && targets.length && targets.length <= MAX_ROWS,
+    );
+    const selection = new Map();
+    const listings = new Set();
+    const revision = targets[0]?.assignmentRevision;
+    for (const input of targets) {
+      const target = validateTarget(input ?? {});
+      check(
+        target.assignmentRevision === revision &&
+          !selection.has(target.id) &&
+          !listings.has(target.listingId),
+      );
+      selection.set(target.id, target);
+      listings.add(target.listingId);
+    }
+    return previewPages({
+      selection,
+      serialize,
+      requireValid: check,
+      read: assignedReader(partner, () => assigned(revision)),
+      inspect(row, target) {
+        try {
+          const { link, approval } = snapshot(row, target);
+          return { link, approval };
+        } catch (error) {
+          if (!(error instanceof OlxError)) throw error;
+          return null;
+        }
+      },
+      complete(result) {
+        const counts = {};
+        const items = [];
+        for (const [externalOfferId, { listingId, sku }] of selection) {
+          const item = batchResult(result(externalOfferId));
+          counts[item.code] = (counts[item.code] ?? 0) + 1;
+          items.push({ externalOfferId, listingId, sku, ...item });
+        }
+        return { counts, items };
+      },
+    });
+  }
+
   async function attachExisting(input, approval) {
     const snapshot = await inspect(input);
     check(snapshot.approval === approval);
     const key = "advert:" + snapshot.link.id;
-    const previous = journal.get(key);
-    if (previous) {
-      if (previous.approval === approval) return false;
-      // Re-consent after reassignment cannot repurpose another product or
-      // sidestep the unresolved result of a previous write.
-      check(
-        previous.approval &&
-          previous.assignmentRevision < snapshot.link.assignmentRevision &&
-          previous.listingId === snapshot.link.listingId &&
-          previous.sku === snapshot.link.sku &&
-          previous.reference === snapshot.link.reference &&
-          !hasPendingWrite(journal, snapshot.link.id),
-      );
-    }
+    const status = attachmentStatus(snapshot);
+    check(status !== "REVIEW");
+    if (status === "ALREADY_ATTACHED") return false;
     journal.put(key, { ...snapshot.link, approval });
     return true;
   }
-  return { previewExisting, attachExisting, assigned };
+  return { previewExisting, previewExistingBatch, attachExisting, assigned };
 }
