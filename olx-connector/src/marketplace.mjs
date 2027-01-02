@@ -30,7 +30,10 @@ export function createMarketplace({
 
   async function offer(id, { feed = false } = {}) {
     const link = binding(id);
-    if (link?.approval && !(await assigned(link.assignmentRevision, { feed })))
+    if (
+      link?.approval &&
+      !(await assigned(link.assignmentRevision, { allowRetired: feed }))
+    )
       return null;
     return link ? readManaged(await detail(id), link) : null;
   }
@@ -121,6 +124,18 @@ export function createMarketplace({
             link.assignmentRevision === assignmentRevision,
         );
         await assigned(link.assignmentRevision);
+        // After an offline operator decision, recover the approved content
+        // only through the original receipt checks. Never replay the PUT.
+        const pending = pendingAdverts(journal).get(link.id);
+        if (
+          pending &&
+          !hasPendingWrite(journal, link.id) &&
+          journal.get(pending).outcome === "SUCCEEDED" &&
+          journal.get("write:" + pending).link.approval === link.approval
+        ) {
+          requireAction(await result(pending));
+          link = binding(link.id);
+        }
       }
       const row = await detail(link.id);
       before = digest(row);
@@ -177,6 +192,7 @@ export function createMarketplace({
           await assigned(link.assignmentRevision);
           requireAction((await options.claimActive?.()) === true);
           requireAction(digest(await detail(link.id)) === before);
+          requireAction((await options.claimActive?.()) === true);
           requireAction(deadlineMs - clock().getTime() >= 12000);
         }
         // The offline stock source is synchronous. Check again after seller verification.

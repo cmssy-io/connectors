@@ -69,6 +69,15 @@ export function createPilot({
   });
   const marketplace = {
     ...market,
+    superseded: async (revision) => {
+      const current = await cmssy.listings.effectiveCapabilities({
+        accountId: config.accountId,
+      });
+      return (
+        Number.isSafeInteger(current?.assignmentRevision) &&
+        current.assignmentRevision > revision
+      );
+    },
     sale: (id) => {
       requireSales();
       return readOrder(partner, id);
@@ -76,11 +85,20 @@ export function createPilot({
     documentForSale: async (order) => {
       requireSales();
       // Sales are authorized separately via sales.check and sales.import.
+      const links = new Map();
       for (const item of order.items ?? []) {
         const link = market.binding(item.advertId);
-        if (link?.approval) await handoff.assigned(link.assignmentRevision);
+        if (
+          link?.approval &&
+          !(await handoff.assigned(link.assignmentRevision, {
+            allowRetired: true,
+          }))
+        )
+          continue;
+        links.set(item.advertId, link);
       }
-      return saleForOrder(order, partner, market.binding, policy);
+      // A late order from a retired assignment needs mapping review.
+      return saleForOrder(order, partner, (id) => links.get(id), policy);
     },
     sales: async () => {
       if (!reconciled()) throw new OlxError("OLX orders need reconciliation");

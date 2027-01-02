@@ -51,11 +51,11 @@ export function createHandoff({
   const identity = partner.identity();
   const { workspaceId, integrationId, accountId } = config;
 
-  async function assigned(revision, { feed = false } = {}) {
+  async function assigned(revision, { allowRetired = false } = {}) {
     const current = await cmssy.listings.effectiveCapabilities({ accountId });
     // Retired adverts can still appear in the change feed after reassignment.
     if (
-      feed &&
+      allowRetired &&
       Number.isSafeInteger(current?.assignmentRevision) &&
       current.assignmentRevision > revision
     )

@@ -468,6 +468,11 @@ function engine({
 
   async function advance(key, item, live) {
     let entry = journal.get(key);
+    // An operator may have settled this command and reassigned the account
+    // while the self-hosted worker was offline. Old claims are no longer readable.
+    if (!guard && entry && !SETTLED.includes(entry.state) && marketplace.superseded &&
+        await marketplace.superseded(entry.command.assignmentRevision))
+      return record(key, { state: "UNKNOWN", command: entry.command, reason: "ASSIGNMENT_CHANGED", applied: null });
     if (!entry || entry.state === "REFUSED") entry = await claim(key, item, live);
     else if (entry.state === "CLAIMING") entry = await reconcileClaim(key, entry);
     if (entry.state === "CLAIMED") entry = await apply(key, entry, live);

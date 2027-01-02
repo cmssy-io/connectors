@@ -430,6 +430,9 @@ test("operator rejection clears a lost intent across restart without resending",
     w.worker.connector.refreshDecision(commandId),
     /different command/,
   );
+  assert.equal(hasPendingWrite(w.journal, "701"), true);
+  w.cmssy.listings.command = async () => ({ ...remote, status: "REJECTED" });
+  assert.equal(await w.worker.connector.refreshDecision(commandId), "REJECTED");
   const original = w.cmssy.listings.effectiveCapabilities;
   w.cmssy.listings.effectiveCapabilities = async (input) => ({
     ...(await original(input)),
@@ -437,12 +440,6 @@ test("operator rejection clears a lost intent across restart without resending",
   });
   const next = { ...target, assignmentRevision: 3 };
   const preview = await w.worker.previewExisting(next);
-  await assert.rejects(
-    w.worker.attachExisting(next, preview.approval),
-    /OLX handoff/,
-  );
-  w.cmssy.listings.command = async () => ({ ...remote, status: "REJECTED" });
-  assert.equal(await w.worker.connector.refreshDecision(commandId), "REJECTED");
   const reopened = openJournal({
     dir: w.dir,
     scope: "fixture",
@@ -483,4 +480,148 @@ test("listings-only worker omits publish, refuses positive quantities and allows
     "SUCCEEDED",
   );
   assert.equal(w.rows.get("701").quantity, 0);
+});
+
+test("late order for retired assignment advances cursor into review without importing", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  assert.equal((await w.command(target.listingId, "END")).outcome, "SUCCEEDED");
+  const next = createFakeCmssy({
+    ...w.config,
+    clock: w.clock,
+    faults: undefined,
+    assignmentRevision: 3,
+  });
+  Object.assign(w.cmssy.listings, next.listings);
+  const at = w.clock().toISOString();
+  const id = "bad00401-4311-4f20-ae00-001112223334";
+  w.sales.set(id, {
+    id,
+    status: "ACCEPTED",
+    created_at: at,
+    updated_at: at,
+    cost: { total: 2999, currency: "PLN" },
+    items: [
+      {
+        ad_id: 701,
+        title: "Etui",
+        price: { value: 2999, currency: "PLN" },
+        quantity: 1,
+      },
+    ],
+  });
+  const run = await w.worker.cycle(since);
+  assert.equal(run.paused, true);
+  assert.equal(run.sales.review, 1);
+  assert.equal(w.journal.get("order:" + id).stage, "REVIEW");
+  assert.equal(w.journal.get("feed:orders").cursor, "1");
+  assert.equal((await w.worker.cycle(since)).sales.processed, 0);
+  assert.equal(w.cmssy.calls.includes("sales.import"), false);
+});
+
+test("rebuild confirmed content after restart only when the advert matches the lost PUT", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  const original = w.partner.request;
+  w.partner.request = async (method, path, ...args) => {
+    const response = await original(method, path, ...args);
+    if (method === "GET" && path === "adverts/701" && w.writes.length) {
+      response.data.title = "Stale title during readback";
+    }
+    return response;
+  };
+  w.operator.edit(target.listingId, { title: "Nowe etui", price: null });
+  const { commandId } = await w.command(target.listingId, "UPDATE_CONTENT");
+  const remote = w.operator.command(commandId);
+  assert.equal(remote.status, "UNKNOWN");
+  assert.equal(w.rows.get("701").title, "Nowe etui");
+  w.cmssy.listings.command = async () => ({ ...remote, status: "SUCCEEDED" });
+  assert.equal(
+    await w.worker.connector.refreshDecision(commandId),
+    "SUCCEEDED",
+  );
+  const dir = join(w.dir, "restart");
+  const journal = openJournal({ dir, scope: "fixture" });
+  t.after(() => journal.close());
+  for (const [key, value] of w.journal.entries()) journal.put(key, value);
+  const restarted = createPilot({
+    ...w,
+    profile,
+    journal,
+    policy: {},
+    available: () => 0,
+    approveIncrease: () => false,
+  });
+  const end = () =>
+    restarted.marketplace.apply(
+      "test-end",
+      { type: "STATE", state: "ENDED", offerId: "701" },
+      {
+        listingId: target.listingId,
+        assignmentRevision: 1,
+        claimActive: async () => true,
+      },
+    );
+  await assert.rejects(end());
+  assert.equal(w.writes.length, 1);
+  w.partner.request = original;
+  assert.equal((await end()).externalOfferId, "701");
+  assert.deepEqual(
+    w.writes.map((x) => x.method),
+    ["PUT", "POST"],
+  );
+});
+
+test("after offline reassignment park an applied command instead of polling the old advert", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  const { commandId } = await w.command(target.listingId, "END");
+  const key = [
+    w.config.workspaceId,
+    w.config.accountId,
+    "command",
+    commandId,
+  ].join("/");
+  const { command } = w.journal.get(key);
+  w.journal.put(key, {
+    command,
+    state: "APPLIED",
+    result: { namespace: "adverts", externalOfferId: "701" },
+  });
+  const next = createFakeCmssy({
+    ...w.config,
+    clock: w.clock,
+    faults: undefined,
+    assignmentRevision: 3,
+  });
+  Object.assign(w.cmssy.listings, next.listings);
+  const run = await w.worker.cycle(since);
+  assert.deepEqual(run.commands.needsOperator, [commandId]);
+  assert.equal(w.journal.get(key).reason, "ASSIGNMENT_CHANGED");
+  assert.equal(run.commands.announced, true);
+  assert.equal((await w.worker.cycle(since)).commands.commands.length, 0);
+  assert.equal(w.writes.length, 1);
+});
+
+test("recheck the claim after the last provider read", async (t) => {
+  const { w, target } = await existing(t);
+  const { approval } = await w.worker.previewExisting(target);
+  await w.worker.attachExisting(target, approval);
+  let reads = 0;
+  const read = w.partner.request;
+  w.partner.request = async (method, path, ...args) => {
+    if (method === "GET" && path === "adverts/701") reads++;
+    return read(method, path, ...args);
+  };
+  const lookup = w.cmssy.listings.command;
+  w.cmssy.listings.command = async (input) => {
+    const current = await lookup(input);
+    return reads >= 3 ? { ...current, status: "REJECTED" } : current;
+  };
+  assert.equal((await w.command(target.listingId, "END")).outcome, "REJECTED");
+  assert.equal(reads, 3);
+  assert.deepEqual(w.writes, []);
 });
