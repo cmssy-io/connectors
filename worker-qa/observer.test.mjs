@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { observe } from "./observer.mjs";
+import { observe, heartbeatCoverage } from "./observer.mjs";
 
 const at = (s) => `2026-01-01T00:00:${String(s).padStart(2, "0")}.000Z`;
 const ev = (s, type, processId, taskId, attemptId) => ({ processId, taskId, attemptId, type, at: at(s) });
@@ -111,4 +111,94 @@ test("worker heartbeat is not an effect, timestamps must round-trip at milliseco
   assert.deepEqual(observe([...events, heartbeat]), observe(events));
   for (const time of ["2026-02-31T12:00:00.000Z", "2026-03-01T00:00:00.0001Z"])
     assert.throws(() => observe([{ ...heartbeat, at: time }]), /ISO UTC/);
+});
+
+const minute = 60_000;
+const minutes = 72 * 60;
+const stamp = (i) => new Date(Date.UTC(2026, 0, 1) + i * minute).toISOString();
+const heartbeat = (i, processId = "A") => ({ type: "heartbeat", processId, at: stamp(i) });
+const build = "a".repeat(64);
+const processWindow = (processId, from, to) => ({ processId, build, from: stamp(from), to: stamp(to) });
+const window = {
+  start: stamp(0), end: stamp(minutes), observedAt: stamp(minutes), build,
+  processes: [processWindow("A", 0, minutes)],
+};
+const beats = Array.from({ length: minutes }, (_, i) => heartbeat(i + 1));
+
+test("72h heartbeat coverage counts unique samples despite scrambled export and duplicate lines", () => {
+  const events = [beats[5], ...beats].reverse();
+  assert.deepEqual(heartbeatCoverage(events, window), {
+    start: window.start, end: window.end, build, samples: minutes, maxGapMs: minute, gaps: [],
+    processes: 1, silentProcesses: 0, uncoveredMs: 0, overlapMs: 0,
+  });
+  assert.equal(events[0].at, window.end, "observer must not reorder the caller's export");
+});
+
+test("72h heartbeat coverage includes both edges, exact three-minute threshold and silence", () => {
+  const events = beats.filter((_, i) => i >= 2 && i !== 59 && i !== 60 && i < minutes - 3);
+  events.push({ type: "ack", at: stamp(60), processId: "A", taskId: "t", attemptId: "1" });
+  const result = heartbeatCoverage(events, window);
+  assert.deepEqual(result.gaps, [
+    { from: stamp(0), to: stamp(3) },
+    { from: stamp(59), to: stamp(62) },
+    { from: stamp(minutes - 3), to: stamp(minutes) },
+  ], "activity alone cannot replace a heartbeat");
+  const empty = heartbeatCoverage([], window);
+  assert.equal(empty.maxGapMs, 72 * 3600_000);
+  assert.equal(empty.silentProcesses, 1);
+  assert.deepEqual(empty.gaps, [{ from: window.start, to: window.end }]);
+});
+
+test("72h heartbeat coverage separates process downtime and overlap from sample gaps", () => {
+  const processes = [
+    processWindow("B", 21, minutes),
+    processWindow("silent", 4, 8),
+    processWindow("A", 0, 20),
+    processWindow("nested", 5, 6),
+  ];
+  const events = beats.map((e, i) => i < 20 ? e : heartbeat(i + 1, "B"));
+  const result = heartbeatCoverage(events, { ...window, processes });
+  assert.deepEqual(result.gaps, []);
+  assert.equal(result.uncoveredMs, minute, "even a one-minute process gap must remain visible");
+  assert.equal(result.overlapMs, 4 * minute, "triple overlap counts elapsed time once");
+  assert.equal(result.silentProcesses, 2);
+  assert.equal(result.processes, 4);
+  assert.doesNotMatch(JSON.stringify(result), /silent"|nested|processId/, "no raw process identifiers");
+});
+
+test("72h heartbeat coverage refuses an incomplete window or unverifiable provenance", () => {
+  for (const patch of [
+    { end: stamp(minutes - 1), processes: [processWindow("A", 0, minutes - 1)] },
+    { observedAt: stamp(minutes - 1) }, { start: "invalid" },
+    { processes: [] }, { processes: [...window.processes, ...window.processes] },
+    { build: "b".repeat(64) }, { processes: [processWindow("A", 10, 4)] },
+    { processes: [processWindow("A", -1, minutes)] },
+  ]) assert.throws(() => heartbeatCoverage([], { ...window, ...patch }), TypeError);
+  for (const event of [heartbeat(1, "other"), heartbeat(-1), heartbeat(minutes + 1)]) {
+    assert.throws(() => heartbeatCoverage([event], window), /process window/);
+  }
+  assert.throws(() => heartbeatCoverage([stop(1, "A"), heartbeat(2)], window), /stop/);
+});
+
+test("72h heartbeat coverage ends availability at shutdown even when the last sample is recent", () => {
+  const events = [...beats.slice(0, -1), { ...heartbeat(minutes - 0.5), type: "stop" }];
+  const result = heartbeatCoverage(events, window);
+  assert.equal(result.uncoveredMs, 30_000, "a process lifetime cannot mask an early clean stop");
+  assert.equal(result.maxGapMs, minute, "stop does not count as a sample");
+  assert.equal(result.samples, minutes - 1);
+});
+
+test("72h heartbeat coverage preserves host overlap during a clean shutdown", () => {
+  const processes = [processWindow("A", 0, 61), processWindow("B", 60, minutes)];
+  const result = heartbeatCoverage([{ ...heartbeat(60), type: "stop" }], { ...window, processes });
+  assert.equal(result.overlapMs, minute, "worker stop precedes host exit");
+  assert.equal(result.uncoveredMs, 0);
+});
+
+test("72h heartbeat coverage measures the longest internal gap and not only the tail", () => {
+  const result = heartbeatCoverage(beats.filter((_, i) => i < 10 || i >= 16), window);
+  assert.equal(result.maxGapMs, 7 * minute);
+  assert.throws(() => heartbeatCoverage([], {
+    ...window, build: "bad", processes: [{ ...window.processes[0], build: "bad" }],
+  }), /build/);
 });
