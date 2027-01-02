@@ -18,6 +18,7 @@ const INACTIVE = new Set([
 export const isInactive = (status) => INACTIVE.has(status);
 
 export class OlxError extends Error {}
+export class OlxAdvertMissing extends OlxError {}
 
 export class OlxRateLimit extends OlxError {
   constructor(retryAfter) {
@@ -137,6 +138,12 @@ function partner({ token, sellerId, transport = fetch }, pilot = false) {
         response.status !== 200 &&
         !(method === "POST" && response.status === 201)
       ) {
+        if (
+          method === "GET" &&
+          response.status === 404 &&
+          /^adverts\/[1-9]\d*$/.test(path)
+        )
+          throw new OlxAdvertMissing("OLX HTTP 404 read failed");
         if (response.status === 429)
           throw new OlxRateLimit(response.headers.get("retry-after"));
         const message = {

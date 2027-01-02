@@ -1,12 +1,18 @@
 // @ts-check
 import { digest } from "../../channel-connector/src/config.mjs";
-import { assignedReader, MAX_ROWS, previewPages } from "./preview-pages.mjs";
+import {
+  coalesce,
+  assignedReader,
+  MAX_ROWS,
+  previewPages,
+} from "./preview-pages.mjs";
 import { editable, readManaged } from "./adverts.mjs";
 import { discoveryOffer } from "./discovery-offer.mjs";
-import { identifier, OlxError } from "./olx.mjs";
+import { identifier, OlxError, OlxAdvertMissing } from "./olx.mjs";
 
 // Index outstanding intents once per open journal, including after a restart.
 const unresolved = new WeakMap();
+const runningBatches = new WeakMap();
 export function pendingAdverts(journal) {
   let index = unresolved.get(journal);
   if (!index) {
@@ -196,9 +202,7 @@ export function createHandoff({
       : { code, approval: candidate.approval };
   }
 
-  // Never infer a product from the seller reference. The host supplies the
-  // reviewed targets, and attachExisting still re-reads each exact advert.
-  function previewExistingBatch(targets, serialize) {
+  function validateSelection(targets) {
     check(
       Array.isArray(targets) && targets.length && targets.length <= MAX_ROWS,
     );
@@ -215,20 +219,29 @@ export function createHandoff({
       selection.set(target.id, target);
       listings.add(target.listingId);
     }
+    return { selection, revision };
+  }
+
+  function candidateFor(row, target) {
+    try {
+      const { link, approval } = snapshot(row, target);
+      return { link, approval };
+    } catch (error) {
+      if (!(error instanceof OlxError)) throw error;
+      return null;
+    }
+  }
+
+  // Never infer a product from the seller reference. The host supplies the
+  // reviewed targets, and attachExisting still re-reads each exact advert.
+  function previewExistingBatch(targets, serialize) {
+    const { selection, revision } = validateSelection(targets);
     return previewPages({
       selection,
       serialize,
       requireValid: check,
       read: assignedReader(partner, () => assigned(revision)),
-      inspect(row, target) {
-        try {
-          const { link, approval } = snapshot(row, target);
-          return { link, approval };
-        } catch (error) {
-          if (!(error instanceof OlxError)) throw error;
-          return null;
-        }
-      },
+      inspect: candidateFor,
       complete(result) {
         const counts = {};
         const items = [];
@@ -252,5 +265,147 @@ export function createHandoff({
     journal.put(key, { ...snapshot.link, approval });
     return true;
   }
-  return { previewExisting, previewExistingBatch, attachExisting, assigned };
+
+  // The host keeps the approved input. The journal stores a scope-bound plan
+  // digest, not a second catalog. No remote write or automatic publication.
+  function attachExistingBatch(input, serialize) {
+    const { batchId, rows } = input ?? {};
+    check(
+      typeof batchId === "string" &&
+        /^[0-9a-f]{32}$/.test(batchId) &&
+        Array.isArray(rows) &&
+        rows.length > 0 &&
+        rows.length <= MAX_ROWS,
+    );
+    const { selection, revision } = validateSelection(
+      rows.map((row) => row?.target),
+    );
+    const entries = Array.from(selection.values(), (target, i) => {
+      const approval = rows[i].approval;
+      check(typeof approval === "string" && /^[a-f0-9]{64}$/.test(approval));
+      return { target, approval };
+    });
+    const key = "handoff:" + batchId;
+    const plan = digest(["olx-attach-v1", scope, batchId, entries]);
+    const read = assignedReader(partner, () => assigned(revision));
+    const items = [];
+    const counts = {};
+    const total = entries.length;
+
+    async function verify() {
+      await assigned(revision);
+      await partner.verifySeller();
+      await assigned(revision);
+    }
+    const start = serialize(async () => {
+      const previous = journal.get(key);
+      check(previous === undefined || previous === plan);
+      await verify();
+      if (previous === undefined) journal.put(key, plan);
+      // Two handles may resume the same plan. Do not enqueue an immediate
+      // second attempt behind an in-flight request that may return 429.
+      let active = runningBatches.get(journal);
+      if (!active) {
+        active = new Set();
+        runningBatches.set(journal, active);
+      }
+      const advance = serialize(next);
+      return {
+        next: coalesce(async () => {
+          if (active.has(batchId))
+            throw new OlxError("OLX batch step in progress");
+          active.add(batchId);
+          try {
+            return await advance();
+          } finally {
+            active.delete(batchId);
+          }
+        }),
+      };
+    });
+
+    // A recorded result describes a local commit, never current availability.
+    function recorded({ target, approval }) {
+      const { id } = target;
+      const result = journal.get(key + ":" + id);
+      if (result === "REVIEW") return "REVIEW";
+      const link = journal.get("advert:" + id);
+      if (link?.handoffPlan !== plan && result !== "ALREADY_ATTACHED")
+        return null;
+      return link?.approval === approval &&
+        link.id === id &&
+        link.sku === target.sku &&
+        link.listingId === target.listingId &&
+        link.assignmentRevision === revision &&
+        !hasPendingWrite(journal, id) &&
+        contentIsCurrent(journal, link)
+        ? "RECORDED"
+        : "REVIEW";
+    }
+
+    async function apply({ target, approval }) {
+      const { id } = target;
+      let response;
+      try {
+        response = await read("adverts/" + id);
+      } catch (error) {
+        if (!(error instanceof OlxAdvertMissing)) throw error;
+        await assigned(revision);
+      }
+      const candidate = candidateFor(response?.data, target);
+      const status =
+        candidate?.approval === approval
+          ? batchResult(candidate).code
+          : "REVIEW";
+      if (status === "READY") {
+        // Receipt and binding land in one fsynced record. No cursor can
+        // get ahead of a failed commit or fall behind a successful one.
+        journal.put("advert:" + id, {
+          ...candidate.link,
+          approval,
+          handoffPlan: plan,
+        });
+        return "ATTACHED";
+      }
+      // Preserve an earlier batch's receipt when this link already exists.
+      journal.put(key + ":" + id, status);
+      return status;
+    }
+
+    function append(id, code) {
+      items.push({ externalOfferId: id, code });
+      counts[code] = (counts[code] ?? 0) + 1;
+    }
+
+    async function next() {
+      check(items.length < total && journal.get(key) === plan);
+      const entry = entries[items.length];
+      if (recorded(entry)) {
+        await verify();
+        // Keep replay bounded and leave room for sales and withdrawals.
+        const end = Math.min(items.length + 50, total);
+        while (items.length < end) {
+          const row = entries[items.length];
+          const code = recorded(row);
+          if (!code) break;
+          append(row.target.id, code);
+        }
+      } else {
+        append(entry.target.id, await apply(entry));
+      }
+      const checked = items.length;
+      return checked === total
+        ? { done: true, checked, total, counts, items }
+        : { done: false, checked, total };
+    }
+    return start();
+  }
+
+  return {
+    previewExisting,
+    previewExistingBatch,
+    attachExisting,
+    attachExistingBatch,
+    assigned,
+  };
 }
