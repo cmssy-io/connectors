@@ -61,15 +61,16 @@ export function previewPages({
     finished = true;
     return { done: true, checked: results.size + batch.size, total, ...result };
   }
-  // A queued double click must not retry a throttled page automatically.
-  const advance = serialize(nextPage);
+  return { nextPage: coalesce(serialize(nextPage)) };
+}
+
+// A queued double click must not retry a throttled request automatically.
+export function coalesce(advance) {
   let pending;
-  return {
-    nextPage() {
-      pending ??= advance().finally(() => {
-        pending = undefined;
-      });
-      return pending;
-    },
+  return () => {
+    pending ??= advance().finally(() => {
+      pending = undefined;
+    });
+    return pending;
   };
 }

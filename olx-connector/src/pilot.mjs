@@ -275,6 +275,8 @@ export function createPilot({
     // Capture primitive inputs now. Only nextPage touches the partner or journal.
     previewExistingBatch: async (targets) =>
       handoff.previewExistingBatch(targets, serialize),
+    attachExistingBatch: async (input) =>
+      handoff.attachExistingBatch(input, serialize),
     previewExisting: (target) => previewExisting({ ...target }),
     attachExisting: (target, approval) =>
       attachExisting({ ...target }, approval),

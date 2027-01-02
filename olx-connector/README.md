@@ -134,8 +134,41 @@ console.log(result.counts);
 ```
 
 - Konektor czyta po 50 ogłoszeń do znalezienia wszystkich wybranych lub końca listy. Limit wynosi 250 000 odczytanych wierszy. Każda strona potwierdza sprzedawcę i przypisanie. Po `OlxRateLimit` odczekaj zgodnie z `retryAfter` lub zastosuj narastające opóźnienie z limitem prób i ponów tę samą stronę. Po restarcie zacznij podgląd od początku.
-- Dopiero końcowy wynik zawiera `items` w kolejności wejściowej. Sprawdź `externalOfferId`, `listingId` i `sku`. Odłóż `REVIEW` (np. zmiana danych lub konflikt) i `NOT_FOUND` (brak w odczycie). Pomiń `ALREADY_ATTACHED`. Tylko dla wybranych przez operatora pozycji `READY` wywołuj kolejno `attachExisting(target, item.approval)`.
+- Dopiero końcowy wynik zawiera `items` w kolejności wejściowej. Sprawdź `externalOfferId`, `listingId` i `sku`. Odłóż `REVIEW` (np. zmiana danych lub konflikt) i `NOT_FOUND` (brak w odczycie). Pomiń `ALREADY_ATTACHED`. Do przypisania wybierz tylko zaakceptowane przez operatora pozycje `READY`.
 - Podgląd niczego nie przypisuje. Lista OLX może się różnić od szczegółów ogłoszenia. Każde przypisanie sprawdza aktualny szczegół, więc przy rozbieżności wróć do pojedynczego podglądu. Brak w odczycie nie oznacza usunięcia ogłoszenia.
+
+### Przypisanie grupy z możliwością wznowienia
+
+Po zatwierdzeniu grupy host zapisuje w chronionym magazynie pracy **jeden** identyfikator partii (32 małe znaki szesnastkowe) oraz uporządkowaną listę wybranych mapowań i potwierdzeń. Przekazuj wyłącznie pola mapowania opisane powyżej. Nie zapisuj konfiguracji połączenia, kluczy ani odpowiedzi OLX. Tak przygotujesz wejście w pilocie lokalnym.
+
+```js
+// acceptedIds zawiera wyłącznie ID z decyzji operatora dla tego podglądu.
+const byId = new Map(targets.map(target => [target.externalOfferId, target]));
+const input = {
+  batchId: crypto.randomUUID().replaceAll("-", ""),
+  rows: result.items
+    .filter(item => item.code === "READY" && acceptedIds.has(item.externalOfferId))
+    .map(item => ({ target: byId.get(item.externalOfferId), approval: item.approval })),
+};
+```
+
+Jeśli lista jest pusta, zakończ bez uruchamiania partii. Górna granica to 250 000 wierszy. Dopasuj rozmiar do pamięci procesu, ponieważ plan i wyniki pozostają w pamięci. Przy ograniczonych zasobach podziel zatwierdzony wybór na mniejsze grupy z osobnymi identyfikatorami, zachowując decyzję operatora. Po zapisaniu wejścia host wywołuje poniższy kod. Po restarcie odtwarza to samo wejście i otwiera ten sam dziennik.
+
+```js
+const job = await pilot.attachExistingBatch(input);
+let progress;
+do {
+  // Tu host może odczekać do następnego okna limitu lub wstrzymać zadanie.
+  progress = await job.next();
+  console.log(progress.checked, progress.total);
+} while (!progress.done);
+console.log(progress.counts);
+```
+
+- Jedno wywołanie `next()` sprawdza najwyżej jedną nową pozycję lub odtwarza do 50 wyników z dziennika. Zadanie oddaje kolejkę między krokami. Każde nowe powiązanie wymaga zgodności szczegółu z podglądem oraz kontroli przypisania i sprzedawcy. Nie publikuje, nie edytuje ogłoszeń i nie zmienia ról w Cmssy.
+- Końcowe `items` i `counts` opisują przebieg. `ATTACHED` oznacza nowy zapis lokalny, `ALREADY_ATTACHED` potwierdzenie istniejącego, `RECORDED` odtworzenie zapisu tej partii bez ponownego pobrania szczegółu. Nie traktuj potwierdzenia historycznego jako aktualnego stanu oferty.
+- `REVIEW` obejmuje m.in. niezgodną wersję, brak ogłoszenia (404 szczegółu) i konflikt powiązania. Odłóż wyjątki do ponownego podglądu. Powtórzenie partii nie zatwierdzi ich automatycznie. Po nowej decyzji użyj nowego identyfikatora. Zmiana składu, kolejności lub zgód pod starym identyfikatorem zostanie odrzucona.
+- Prowadź partię z jednego uchwytu. Równoczesne wywołania tego samego kroku współdzielą wynik. Równoległy krok z drugiego uchwytu tej partii zostanie odrzucony. Po 429 odczekaj jak przy podglądzie i ponów przerwany krok. Utrata uprawnień, zmiana sprzedawcy lub awaria dziennika zatrzymuje pracę. Po błędzie zapisu zamknij dziennik. Usuń przyczynę awarii i otwórz go ponownie przed wznowieniem. Odczyt odtworzy całe wpisy, a otwarcie do zapisu usunie niepełną końcówkę. Nie kopiuj dziennika do innego konta ani nie uruchamiaj drugiego procesu na tym samym katalogu. Zobacz [testy wznowienia](test/handoff-batch.test.mjs).
 
 ### Podgląd Przesyłek dla grupy przejętych ogłoszeń
 
