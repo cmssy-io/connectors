@@ -8,6 +8,7 @@
   "scripts": {
     "demo": "node src/demo.mjs",
     "doctor": "node --env-file-if-exists=.env src/cli.mjs doctor",
+    "probe": "node --env-file-if-exists=.env src/cli.mjs probe",
     "discover": "node --env-file-if-exists=.env src/cli.mjs discover",
     "preview": "node --env-file-if-exists=.env src/cli.mjs preview",
     "test": "node --test test/*.test.mjs",

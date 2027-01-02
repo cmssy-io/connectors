@@ -389,6 +389,39 @@ test("a failed DNS lookup leaves the same grant available for a later refresh", 
   assert.equal(w.grants[1].refresh_token, "refresh-example-1");
 });
 
+test("expiry before refresh preserves the grant and sends nothing", async (t) => {
+  const w = await setup(t);
+  await w.login();
+  w.flags.time += 3600000;
+  const expired = new Error("sample expired");
+  await assert.rejects(
+    w.session.discoveryToken(() => {
+      throw expired;
+    }),
+    (e) => e === expired,
+  );
+  assert.equal(w.grants.length, 1);
+  assert.equal(await w.session.accessToken(), "access-example-2");
+  assert.equal(w.grants[1].refresh_token, "refresh-example-1");
+});
+
+test("expiry after rotation preserves the new unverified token", async (t) => {
+  const w = await setup(t);
+  await w.login();
+  w.flags.time += 3600000;
+  const expired = new Error("sample expired");
+  await assert.rejects(
+    w.session.discoveryToken(() => {
+      if (w.grants.length === 2) throw expired;
+    }),
+    (e) => e === expired,
+  );
+  assert.equal(w.checks.length, 1);
+  assert.equal(await w.session.accessToken(), "access-example-2");
+  assert.equal(w.checks.length, 2);
+  assert.equal(w.grants.length, 2);
+});
+
 test("revoked and uncertain refreshes require login without exposing provider diagnostics", async (t) => {
   const w = await setup(t);
   for (const status of [400, 401, 429, 200]) {
