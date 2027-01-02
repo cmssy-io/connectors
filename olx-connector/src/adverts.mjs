@@ -1,7 +1,9 @@
 // @ts-check
 import { MarketplaceError } from "../../channel-connector/src/index.mjs";
 import { digest } from "../../channel-connector/src/config.mjs";
-import { fixedPrice, identifier, OlxError } from "./olx.mjs";
+import { costCode, freshStock } from "./adoption.mjs";
+import { isoInstant } from "./discovery-offer.mjs";
+import { fixedPrice, identifier, isInactive, OlxError } from "./olx.mjs";
 
 export function requireAction(condition, code = "UNSUPPORTED") {
   if (!condition) throw new MarketplaceError(code);
@@ -124,7 +126,7 @@ export function editable(row) {
   );
 }
 
-export function readManaged(row, link) {
+export function readManaged(row, link, { observation = false } = {}) {
   if (
     identifier(row?.id) !== link.id ||
     (link.reference
@@ -132,6 +134,17 @@ export function readManaged(row, link) {
       : String(row.external_id) !== link.externalId)
   )
     throw new OlxError("Foreign OLX advert");
+  if (observation && row.status !== "removed_by_user" && isInactive(row.status))
+    return {
+      id: link.id,
+      sku: link.sku,
+      title: row.title,
+      state: "REVIEW",
+      reason: row.status,
+      price: null,
+      quantity: null,
+      version: digest(row),
+    };
   const price = fixedPrice(row.price);
   if (!price || !text(row.title) || !text(row.status))
     throw new OlxError("Incomplete advert readback");
@@ -143,7 +156,9 @@ export function readManaged(row, link) {
     row.status === "active"
       ? "ACTIVE"
       : row.status === "removed_by_user"
-        ? "ENDED"
+        ? link.pause?.snapshot === digest(row)
+          ? "PAUSED"
+          : "ENDED"
         : null;
   if (!state) throw new OlxError("OLX advert awaiting review");
   return {
@@ -163,6 +178,91 @@ export function readManaged(row, link) {
   };
 }
 
+// The pilot transport provides a monotonic revision. Never infer ownership
+// from removed_by_user or an OLX timestamp. Missing evidence disables this path.
+export function visibilityChange({ action, row, link, key, journal, command }) {
+  const pause = action.operation === "PAUSE";
+  const seen = readManaged(row, link, { observation: true });
+  requireAction(
+    link.approval &&
+      command?.operation === action.operation &&
+      command.listingId === link.listingId &&
+      command.assignmentRevision === link.assignmentRevision &&
+      (pause || action.operation === "RESUME") &&
+      seen.state === (pause ? "ACTIVE" : "PAUSED") &&
+      digest(editable(row)) === link.content &&
+      Number.isSafeInteger(row.revision) &&
+      row.revision >= 0 &&
+      row.revision < Number.MAX_SAFE_INTEGER,
+  );
+  if (!pause) {
+    const decision = journal.get(link.pause.key);
+    requireAction(
+      decision?.state === "DONE" &&
+        decision.outcome === "SUCCEEDED" &&
+        decision.command.operation === "PAUSE" &&
+        decision.command.listingId === link.listingId &&
+        decision.command.assignmentRevision === link.assignmentRevision,
+    );
+    // Activating does not restore delivery quantity. Never expose a stale or empty allocation.
+    if (row.ad_delivery != null) requireAction(seen.quantity > 0);
+  }
+  const status = pause ? "removed_by_user" : "active";
+  const snapshot = digest({ ...row, status, revision: row.revision + 1 });
+  const validUntil = Date.parse(isoInstant(row.valid_to) ?? "");
+  return {
+    plan: {
+      method: "POST",
+      path: "adverts/" + link.id + "/commands",
+      body: pause
+        ? { command: "deactivate", is_success: false }
+        : { command: "activate" },
+    },
+    state: pause ? "PAUSED" : "ACTIVE",
+    snapshot,
+    // Synchronous host evidence, re-evaluated at the last possible moment.
+    authorize(evidence, available, now) {
+      requireAction(
+        now < validUntil &&
+          evidence?.reason === "rule" &&
+          !costCode(evidence.costMinor),
+      );
+      const { ev } = freshStock({
+        stock: evidence,
+        now,
+        limits: { stockMaxAgeMs: 60000 },
+      });
+      requireAction(
+        ev && ev.sourceRevision >= 0 && ev.availableUnits === available,
+      );
+      if (pause) {
+        requireAction(
+          available === 0 &&
+            Number.isSafeInteger(ev.consecutiveZero) &&
+            ev.consecutiveZero >= 2,
+        );
+        return {
+          ...link,
+          pause: {
+            key,
+            snapshot,
+            source: digest(ev.source),
+            sourceRevision: ev.sourceRevision,
+          },
+        };
+      }
+      requireAction(
+        digest(ev.source) === link.pause.source &&
+          ev.sourceRevision > link.pause.sourceRevision &&
+          ev.observedAt > link.pause.at &&
+          available >= (seen.quantity ?? 1),
+      );
+      const { pause: consumed, ...active } = link;
+      return active;
+    },
+  };
+}
+
 export async function planUpdate({
   action,
   row,
@@ -170,7 +270,7 @@ export async function planUpdate({
   allowIncrease,
   profile,
 }) {
-  const seen = readManaged(row, link);
+  const seen = readManaged(row, link, { observation: true });
   requireAction(seen.state === "ACTIVE");
   const base = editable(row);
   requireAction(digest(base) === link.content);

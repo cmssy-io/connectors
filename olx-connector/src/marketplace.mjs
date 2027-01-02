@@ -8,6 +8,7 @@ import {
   planUpdate,
   readManaged,
   requireAction,
+  visibilityChange,
 } from "./adverts.mjs";
 
 const writes = new WeakMap();
@@ -18,24 +19,43 @@ export function createMarketplace({
   profile,
   available,
   allowIncrease,
+  visibilityEvidence = undefined,
   assigned,
   reconciled,
   clock = () => new Date(),
 }) {
   const identity = partner.identity();
+  const supportsVisibility =
+    partner.conditional === true && typeof visibilityEvidence === "function";
   const linkKey = (id) => "advert:" + identifier(id);
-  const binding = (id) => journal.get(linkKey(id));
+  function binding(id) {
+    const saved = journal.get(linkKey(id));
+    if (!saved?.pendingEnd) return saved;
+    // Resolve from the durable decision, including after a lost report and restart.
+    const { pendingEnd, ...ended } = saved;
+    const decision = journal.get(pendingEnd.key);
+    return decision?.state === "DONE" && decision.outcome === "REJECTED"
+      ? { ...ended, pause: pendingEnd.pause }
+      : ended;
+  }
   const get = (path) => partner.request("GET", path);
   const detail = async (id) => (await get("adverts/" + identifier(id)))?.data;
 
-  async function offer(id, { feed = false } = {}) {
+  async function offer(id, { feed = false, visibilityKey = undefined } = {}) {
     const link = binding(id);
     if (
       link?.approval &&
       !(await assigned(link.assignmentRevision, { allowRetired: feed }))
     )
       return null;
-    return link ? readManaged(await detail(id), link) : null;
+    if (!link) return null;
+    const row = await detail(id);
+    if (visibilityKey) {
+      const intent = journal.get("write:" + visibilityKey);
+      if (!intent || (intent.snapshot && intent.snapshot !== digest(row)))
+        return null;
+    }
+    return readManaged(row, link, { observation: feed || !!visibilityKey });
   }
 
   // Persist the intent before dispatch. A lost POST can only be resolved by a unique match.
@@ -47,6 +67,7 @@ export function createMarketplace({
       await assigned(entry.link.assignmentRevision);
     }
     if (entry.result) return entry.result;
+    if (entry.snapshot && !entry.acknowledged && !entry.localEnd) return null;
     let { link } = entry;
     if (!link.id) {
       const rows = (
@@ -73,20 +94,28 @@ export function createMarketplace({
     )
       return null;
     const row = await detail(link.id);
-    const seen = readManaged(row, link);
+    const seen = readManaged(row, link, { observation: true });
     if (
+      (entry.snapshot && digest(row) !== entry.snapshot) ||
       seen.state !== entry.state ||
       digest(editable(row)) !== link.content ||
       (entry.amount != null && seen.price.amountMinor !== entry.amount) ||
       (entry.quantity != null && seen.quantity !== entry.quantity)
     )
       return null;
-    const receipt = { namespace: identity.namespace, externalOfferId: link.id };
+    const receipt = {
+      namespace: identity.namespace,
+      externalOfferId: link.id,
+      ...(entry.state === "ENDED" && { confirmEnded: true }),
+    };
     if (link.approval && binding(link.id)?.approval !== link.approval)
       return null;
+    if (entry.state === "PAUSED")
+      link = { ...link, pause: { ...link.pause, at: clock().getTime() } };
     journal.put(linkKey(link.id), link);
     journal.put("write:" + key, { ...entry, link, result: receipt });
-    if (link.approval) pendingAdverts(journal).delete(link.id);
+    if (link.approval && !entry.snapshot && entry.state !== "ENDED")
+      pendingAdverts(journal).delete(link.id);
     return receipt;
   }
 
@@ -100,7 +129,7 @@ export function createMarketplace({
       if (!receipt) throw new OlxError("OLX write pending review");
       return receipt;
     }
-    let link, plan, preservedQuantity, before;
+    let link, plan, preservedQuantity, before, transition;
     if (action.type === "CREATE") {
       const externalId = digest([identity, profile.scope, key]).slice(0, 32);
       const body = createBody(
@@ -156,7 +185,43 @@ export function createMarketplace({
         }
       }
       before = digest(row);
-      plan = await planUpdate({ action, row, link, allowIncrease, profile });
+      if (
+        action.type === "STATE" &&
+        action.state === "ENDED" &&
+        link.approval &&
+        link.pause?.snapshot === before
+      ) {
+        // Already inactive. Retire our right to resume without touching OLX.
+        requireAction(
+          !hasPendingWrite(journal, link.id) &&
+            (await options.claimActive?.()) === true,
+        );
+        const { pause, ...ended } = link;
+        journal.put("write:" + key, {
+          sent,
+          link: { ...ended, pendingEnd: { key, pause } },
+          state: "ENDED",
+          localEnd: true,
+          snapshot: before,
+        });
+        pendingAdverts(journal).set(link.id, key);
+        const receipt = await result(key);
+        if (!receipt) throw new OlxError("OLX paused advert changed");
+        return receipt;
+      }
+      if (action.type === "VISIBILITY") {
+        requireAction(supportsVisibility);
+        transition = visibilityChange({
+          action,
+          row,
+          link,
+          key,
+          journal,
+          command: journal.get(key)?.command,
+        });
+        plan = transition.plan;
+      } else
+        plan = await planUpdate({ action, row, link, allowIncrease, profile });
       if (action.type === "CONTENT")
         link = { ...link, content: digest(editable(plan.body)) };
       if (!plan) {
@@ -193,13 +258,19 @@ export function createMarketplace({
     const entry = {
       sent,
       link,
-      state: action.type === "STATE" ? "ENDED" : "ACTIVE",
+      state:
+        transition?.state ?? (action.type === "STATE" ? "ENDED" : "ACTIVE"),
+      ...(transition && { snapshot: transition.snapshot }),
       amount: action.offer?.price?.amountMinor ?? action.price?.amountMinor,
       quantity:
         "quantity" in plan.body ? plan.body.quantity : preservedQuantity,
     };
     if (deadlineMs - clock().getTime() < 25000)
       throw new OlxError("OLX lease too short");
+    function persistIntent() {
+      journal.put("write:" + key, entry);
+      if (link.approval) pendingAdverts(journal).set(link.id, key);
+    }
     const ack = await partner.request(
       plan.method,
       plan.path,
@@ -231,10 +302,30 @@ export function createMarketplace({
               !hasPendingWrite(journal, link.id),
           );
         }
-        journal.put("write:" + key, entry);
-        if (link.approval) pendingAdverts(journal).set(link.id, key);
+        if (!transition) persistIntent();
       },
+      transition
+        ? {
+            expected: before,
+            commit() {
+              const evidence = visibilityEvidence({
+                ...journal.get(key).command,
+                offerId: link.id,
+                sku: link.sku,
+              });
+              requireAction(reconciled());
+              entry.link = transition.authorize(
+                evidence,
+                available(link.sku),
+                clock().getTime(),
+              );
+              persistIntent();
+            },
+          }
+        : undefined,
     );
+    if (transition)
+      journal.put("write:" + key, { ...entry, acknowledged: true });
     if (action.type === "CREATE" && ack?.data?.id != null)
       journal.put("write:" + key, {
         ...entry,
@@ -259,6 +350,7 @@ export function createMarketplace({
     return run;
   }
   return {
+    supportsVisibility,
     identity: partner.identity,
     offer,
     apply,

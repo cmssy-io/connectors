@@ -18,7 +18,12 @@ export function pendingAdverts(journal) {
   if (!index) {
     index = new Map();
     for (const [key, entry] of journal.entries()) {
-      if (key.startsWith("write:") && entry.link?.approval && !entry.result)
+      // Visibility writes remain parked through the second read and report.
+      if (
+        key.startsWith("write:") &&
+        entry.link?.approval &&
+        (!entry.result || entry.snapshot || entry.state === "ENDED")
+      )
         index.set(entry.link.id, key.slice("write:".length));
     }
     unresolved.set(journal, index);

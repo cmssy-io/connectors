@@ -115,7 +115,7 @@ export const facts = (ad, ev) => ({
 
 /**
  * Externally confirmed stock only; Przesyłki quantity is never consulted.
- * @param {Env} env
+ * @param {{stock?:Stock,now:number,limits:{stockMaxAgeMs:number}}} env
  * @returns {{code:string, ev?:undefined}|{code?:undefined, ev:Stock}}
  */
 export function freshStock(env) {

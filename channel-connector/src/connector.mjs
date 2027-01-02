@@ -60,9 +60,15 @@ function contentOf(payload) {
   };
 }
 
-export function plan(command, payload, namespace) {
+export function plan(command, payload, namespace, supportsVisibility = false) {
   const { operation, contractVersion } = command;
   const reject = (errorCode) => ({ reject: { outcome: "REJECTED", errorCode } });
+  if (supportsVisibility === true && (operation === "PAUSE" || operation === "RESUME")) {
+    if (contractVersion !== CONTRACT) return reject("UNSUPPORTED");
+    if (payload.namespace !== namespace || typeof payload.externalOfferId !== "string" || !payload.externalOfferId)
+      return reject("REJECTED");
+    return { action: { type: "VISIBILITY", offerId: payload.externalOfferId, operation } };
+  }
   if (!VERSIONS[operation]?.includes(contractVersion)) return reject("UNSUPPORTED");
   const priced = contractVersion === PRICE_CONTRACT;
   const hasContent =
@@ -165,10 +171,13 @@ function engine({
   faults,
   supportsPublish = true,
 }, guard) {
-  const declaration = supportsPublish ? DECLARATION : {
+  const visibility = !guard && marketplace.supportsVisibility === true;
+  const declaration = {
     ...DECLARATION,
-    operations: DECLARATION.operations.filter(({ operation }) => operation !== "PUBLISH"),
+    operations: DECLARATION.operations.filter(({ operation }) => supportsPublish || operation !== "PUBLISH"),
   };
+  if (visibility)
+    for (const operation of ["PAUSE", "RESUME"]) declaration.operations.push({ operation, kinds: [KIND] });
   const { accountId, workspaceId } = config;
   const { listings } = cmssy;
   const identity = marketplace.identity();
@@ -313,7 +322,7 @@ function engine({
     const budget = budgetFor(entry);
     if (!(clock().getTime() < budget.deadlineMs))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "WRITE_OUTCOME_UNKNOWN");
-    const { action } = plan(entry.command, entry.payload, identity.namespace);
+    const { action } = plan(entry.command, entry.payload, identity.namespace, visibility);
     const readBudget = guard ? await guard.authorize(entry, budget.deadlineMs) : budget;
     const result = await marketplace.result(key, { deadlineMs: readBudget.deadlineMs, action });
     if (result) return record(key, { ...entry, state: "APPLIED", result });
@@ -334,7 +343,7 @@ function engine({
     if (live && !(await live())) return entry;
     if (!payload)
       return reporting(key, entry, { outcome: "REJECTED", errorCode: "UNSUPPORTED" });
-    const planned = plan(command, payload, identity.namespace);
+    const planned = plan(command, payload, identity.namespace, visibility);
     if (planned.reject) return reporting(key, entry, planned.reject);
     const budget = budgetFor(entry);
     const intent = guard ? await guard.begin(entry, planned.action, budget.deadlineMs) : undefined;
@@ -396,12 +405,19 @@ function engine({
           (command.operation !== "PUBLISH" && result.externalOfferId !== entry.payload.externalOfferId))
         return reporting(key, entry, { outcome: "UNKNOWN" }, "RECEIPT_MISMATCH");
     }
-    const seen = await marketplace.offer(result.externalOfferId);
+    const expectedState = command.operation === "PAUSE" ? "PAUSED"
+      : command.operation === "RESUME" ? "ACTIVE"
+      : command.operation === "END" && result.confirmEnded ? "ENDED" : null;
+    const seen = expectedState
+      ? await marketplace.offer(result.externalOfferId, { visibilityKey: key })
+      : await marketplace.offer(result.externalOfferId);
     const observedAt = clock().toISOString();
     const created = creationTime(seen?.createdAt);
     const verified = command.operation === "PUBLISH" && created &&
       created.start <= Date.parse(observedAt) && created.end > entry.startedAt;
     const priced = command.contractVersion === PRICE_CONTRACT;
+    if (expectedState && (seen?.id !== entry.payload.externalOfferId || seen?.state !== expectedState))
+      return reporting(key, entry, { outcome: "UNKNOWN" }, "READBACK_MISMATCH");
     if (!seen || (guard && seen.id !== result.externalOfferId) || (priced && !isMoney(seen.price)) ||
         (command.contractVersion === STOCK_CONTRACT && !Number.isSafeInteger(seen.quantity)))
       return reporting(key, entry, { outcome: "UNKNOWN" }, "READBACK_MISSING");

@@ -199,6 +199,17 @@ console.log(result.counts);
 - Wynik końcowy zawiera pozycje w kolejności wejściowej, liczniki i nieznany koszt (`costMinor: null`). Licznik `checked` obejmuje odnalezione ogłoszenia. `MATCH` wymaga jawnego `delivery_change_allowed: true` i oznacza zgodność kategorii, ceny i pomiarów ze wszystkimi wybranymi opcjami. `ALREADY_ENABLED` obejmuje też włączone Przesyłki z ilością zero. `CHANGE_BLOCKED` oznacza odmowę zmiany przez OLX. Brak jednoznacznego sygnału, nieznany status lub różnica względem zatwierdzonego skrótu treści prowadzi do `REVIEW`. Skrót zachowuje kolejność kluczy w zagnieżdżonych danych, tak samo jak przy przejęciu. `NOT_FOUND` wymaga sprawdzenia zakresu i kolejności stron. Podgląd odzwierciedla moment odczytu każdej strony. Nie gwarantuje spójnej migawki, dostępnego zapasu, zgody na zapis ani bezpłatnej usługi. Nie włącza Przesyłek.
 - [Przykłady z symulatorem OLX](test/delivery.test.mjs) obejmują zmianę sprzedawcy, przypisania, warunków oraz ponowienie po ograniczeniu tempa.
 
+### Wstrzymanie i wznowienie tej samej oferty w pilocie offline
+
+Uruchom `node --test test/visibility.test.mjs`. [Przykład](src/fixture.mjs) używa symulowanego transportu i przypisanej oferty. Każda zmiana wymaga osobnego polecenia Cmssy. Sam odczyt stanu nie uruchamia publikacji. `END` kończy powiązanie. `PAUSE` je zachowuje. Zakończenie już wstrzymanego, niezmienionego ogłoszenia zamyka powiązanie w Cmssy bez kolejnego zapisu w OLX.
+
+- Opcjonalny synchroniczny `visibilityEvidence` w `createPilot` dostaje dane komendy, ID ogłoszenia i SKU. Tylko pełny pilot z uzgodnioną sprzedażą dopuszcza tę ścieżkę. Bez tej funkcji lub z `listingsOnly` pilot nie deklaruje `PAUSE` ani `RESUME`.
+- Host musi powiązać decyzję z konkretną komendą i ofertą. Potwierdza regułę (`reason: "rule"`), koszt (`costMinor: 0`), źródło (`source`), jego liczbową rewizję (`sourceRevision`), czas odczytu (`observedAt` w ms, do 60 s wstecz) oraz `availableUnits` zgodne ze stanem magazynu. Wstrzymanie wymaga zera i `consecutiveZero` co najmniej 2.
+- Wznowienie wymaga potwierdzonego wstrzymania przez tę regułę, niezmienionego ogłoszenia, ważnego `valid_to` i późniejszego dodatniego odczytu z nowszą rewizją tego samego źródła. Przy Przesyłkach ilość musi być dodatnia i pokryta zapasem. Aktywacja nie uzupełnia wyzerowanej ilości.
+- Pilot wysyła [komendę OLX](https://developer.olx.pl/api/doc) do tego samego ID. Wymaga odpowiedzi 204 i potwierdzenia stanu odczytem. Utrata odpowiedzi na wstrzymanie lub wznowienie zatrzymuje operację do wyjaśnienia. Znane statusy wymagające weryfikacji, np. `outdated`, trafiają w dzienniku do `REVIEW` z przyczyną. Nie zatrzymują strumienia obserwacji innych ogłoszeń. Samo `removed_by_user` nie uprawnia do wznowienia.
+
+Symulator zwiększa `revision` przy każdym zapisie. Wymaga też `conditionalTransport`, który porównuje ogłoszenie z zatwierdzonym stanem w chwili zapisu. To założenia testowe. Przed aktywacją produkcyjną trzeba potwierdzić mechanizm wykrywania cudzych zmian, koszt i uprawnienia na koncie. Polecenia CLI nadal nie zapisują ogłoszeń w OLX.
+
 ### Symulacja operacji masowych
 
 Uruchom `npm run test:adoption` w katalogu `olx-connector`. Nie potrzebujesz konta ani klucza. Test tworzy w pamięci 20 500 przykładowych ogłoszeń, łączy je po parze sprzedawca i ID ogłoszenia oraz sprawdza, czy ich liczba pozostaje stała. Odrzuca obce i zduplikowane ID. Dopasowanie produktu wymaga odrębnej, potwierdzonej mapy. Ten test nie zwiększa limitu `preview`.

@@ -7,6 +7,9 @@ import {
   openJournal,
   tickingClock,
 } from "../../channel-connector/src/index.mjs";
+import { digest } from "../../channel-connector/src/config.mjs";
+import { createBody } from "./adverts.mjs";
+import { discoveryOffer } from "./discovery-offer.mjs";
 import { createPilotPartner } from "./olx.mjs";
 import { createPilot } from "./pilot.mjs";
 
@@ -46,7 +49,7 @@ export const profile = {
   ],
 };
 
-export function fixture({ listingsOnly = false } = {}) {
+export function fixture({ listingsOnly = false, visibility = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "olx-pilot-"));
   const config = {
     workspaceId: "a".repeat(24),
@@ -73,7 +76,18 @@ export function fixture({ listingsOnly = false } = {}) {
     }
     return ids;
   }
-  const flags = { seller: 42, loseResponse: false, increase: false };
+  const flags = {
+    evidence: {
+      reason: "rule",
+      costMinor: 0,
+      source: "warehouse",
+      sourceRevision: 1,
+      consecutiveZero: 2,
+    },
+    seller: 42,
+    loseResponse: false,
+    increase: false,
+  };
   async function transport(url, init) {
     const target = new URL(url);
     if (target.origin !== "https://olx.invalid")
@@ -112,8 +126,10 @@ export function fixture({ listingsOnly = false } = {}) {
     writes.push({ path, method: init.method, body });
     const key = id ?? String(500 + rows.size);
     const row = rows.get(key) ?? { id: Number(key), status: "active" };
-    if (body.command === "deactivate") row.status = "removed_by_user";
-    else Object.assign(row, body);
+    if (body.command === "deactivate" || body.command === "activate") {
+      row.status = body.command === "activate" ? "active" : "removed_by_user";
+    } else Object.assign(row, body);
+    if (visibility) row.revision = (row.revision ?? 0) + 1;
     rows.set(key, row);
     if (flags.loseResponse) {
       flags.loseResponse = false;
@@ -127,6 +143,13 @@ export function fixture({ listingsOnly = false } = {}) {
     token: "fixture",
     sellerId: "42",
     transport,
+    conditionalTransport(url, init, expected) {
+      const id = new URL(url).pathname.split("/").at(-2);
+      if (!rows.has(id) || digest(rows.get(id)) !== expected)
+        return new Response(null, { status: 409 });
+      // No await from comparison to mutation.
+      return transport(url, init);
+    },
   });
   const policy = {
     prices: "unit-grosz",
@@ -144,6 +167,13 @@ export function fixture({ listingsOnly = false } = {}) {
     profile,
     policy,
     available: (sku) => operator.onHand(sku),
+    ...(visibility && {
+      visibilityEvidence: ({ sku }) => ({
+        observedAt: clock().getTime(),
+        availableUnits: operator.onHand(sku),
+        ...flags.evidence,
+      }),
+    }),
     approveIncrease: () => flags.increase,
   });
   async function command(id, op) {
@@ -208,4 +238,57 @@ export function fixture({ listingsOnly = false } = {}) {
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+export async function existing(
+  t,
+  externalId = "merchant-reference",
+  listingsOnly = false,
+  { visibility = false, delivery = true } = {},
+) {
+  const w = fixture({ listingsOnly, visibility });
+  t.after(w.close);
+  await w.worker.cycle(since);
+  w.operator.requestSchema("123");
+  await w.worker.cycle(since);
+  // Only the operator's side has a binding when catalog handoff completes.
+  const row = {
+    ...createBody({ ...listing, media: [] }, profile, externalId, 5),
+    id: 701,
+    status: "active",
+    ...(visibility && { revision: 1, valid_to: "2026-01-08T09:00:00Z" }),
+  };
+  if (externalId === null) delete row.external_id;
+  if (!delivery) {
+    delete row.ad_delivery;
+    delete row.quantity;
+  }
+  w.rows.set("701", row);
+  const listingId = w.operator.createListing(listing);
+  const offer = discoveryOffer(row, since);
+  w.operator.edit(listingId, {
+    price: null,
+    observedState: "ACTIVE",
+    bindings: [
+      {
+        namespace: "adverts",
+        externalOfferId: "701",
+        validFrom: 0,
+        validTo: null,
+      },
+    ],
+  });
+  const { workspaceId, integrationId, accountId } = w.config;
+  const target = {
+    workspaceId,
+    integrationId,
+    accountId,
+    sellerId: "42",
+    listingId,
+    externalOfferId: "701",
+    sku: listing.sku,
+    fingerprint: offer.fingerprint,
+    assignmentRevision: 1,
+  };
+  return { w, target };
 }
