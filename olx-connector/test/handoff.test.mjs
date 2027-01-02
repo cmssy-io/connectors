@@ -486,6 +486,8 @@ test("late order for retired assignment advances cursor into review without impo
   const { w, target } = await existing(t);
   const { approval } = await w.worker.previewExisting(target);
   await w.worker.attachExisting(target, approval);
+  w.operator.setOnHand("CASE-1", 5);
+  const at = w.clock().toISOString();
   assert.equal((await w.command(target.listingId, "END")).outcome, "SUCCEEDED");
   const next = createFakeCmssy({
     ...w.config,
@@ -494,7 +496,6 @@ test("late order for retired assignment advances cursor into review without impo
     assignmentRevision: 3,
   });
   Object.assign(w.cmssy.listings, next.listings);
-  const at = w.clock().toISOString();
   const id = "bad00401-4311-4f20-ae00-001112223334";
   w.sales.set(id, {
     id,
@@ -518,6 +519,34 @@ test("late order for retired assignment advances cursor into review without impo
   assert.equal(w.journal.get("feed:orders").cursor, "1");
   assert.equal((await w.worker.cycle(since)).sales.processed, 0);
   assert.equal(w.cmssy.calls.includes("sales.import"), false);
+  const consent = {
+    snapshot: w.journal.get("order:" + id).snapshot,
+    updatedAt: at,
+    approvals: { 701: approval },
+  };
+  const old = await w.worker.retryOrder(id, { ...consent, updatedAt: since });
+  assert.equal(old.stage, "REVIEW");
+  assert.equal(
+    (await w.worker.retryOrder(id, { ...consent, approvals: { 701: "wrong" } }))
+      .stage,
+    "REVIEW",
+  );
+  assert.equal(w.cmssy.calls.includes("sales.import"), false);
+  const sale = w.sales.get(id);
+  sale.items[0].quantity = 2;
+  sale.cost.total = 5998;
+  const changed = await w.worker.retryOrder(id, consent);
+  assert.equal(changed.stage, "REVIEW");
+  assert.notEqual(changed.snapshot, consent.snapshot);
+  assert.equal(w.cmssy.calls.includes("sales.import"), false);
+  sale.items[0].quantity = 1;
+  sale.cost.total = 2999;
+  assert.equal((await w.worker.retryOrder(id)).stage, "REVIEW");
+  assert.equal((await w.worker.retryOrder(id, consent)).stage, "IMPORTED");
+  assert.equal((await w.worker.cycle(since)).paused, false);
+  assert.equal(w.cmssy.calls.filter((x) => x === "sales.import").length, 1);
+  assert.equal(w.operator.onHand("CASE-1"), 4);
+  assert.equal(w.writes.length, 1);
 });
 
 test("rebuild confirmed content after restart only when the advert matches the lost PUT", async (t) => {
@@ -567,7 +596,16 @@ test("rebuild confirmed content after restart only when the advert matches the l
   await assert.rejects(end());
   assert.equal(w.writes.length, 1);
   w.partner.request = original;
+  // A later sale can reduce quantity independently of editorial content.
+  w.rows.get("701").quantity = 4;
   assert.equal((await end()).externalOfferId, "701");
+  assert.equal(w.rows.get("701").quantity, 4);
+  const oldKey =
+    "write:" +
+    [w.config.workspaceId, w.config.accountId, "command", commandId].join("/");
+  const disk = openJournal({ dir, scope: "fixture", readOnly: true });
+  t.after(() => disk.close());
+  assert.equal(disk.get(oldKey).result?.externalOfferId, "701");
   assert.deepEqual(
     w.writes.map((x) => x.method),
     ["PUT", "POST"],
@@ -598,6 +636,11 @@ test("after offline reassignment park an applied command instead of polling the 
     assignmentRevision: 3,
   });
   Object.assign(w.cmssy.listings, next.listings);
+  const read = w.partner.request;
+  w.partner.request = async (method, path, ...args) => {
+    assert.notEqual(path, "adverts/701");
+    return read(method, path, ...args);
+  };
   const run = await w.worker.cycle(since);
   assert.deepEqual(run.commands.needsOperator, [commandId]);
   assert.equal(w.journal.get(key).reason, "ASSIGNMENT_CHANGED");

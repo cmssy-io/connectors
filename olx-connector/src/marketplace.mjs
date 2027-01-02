@@ -124,20 +124,37 @@ export function createMarketplace({
             link.assignmentRevision === assignmentRevision,
         );
         await assigned(link.assignmentRevision);
-        // After an offline operator decision, recover the approved content
-        // only through the original receipt checks. Never replay the PUT.
-        const pending = pendingAdverts(journal).get(link.id);
-        if (
-          pending &&
-          !hasPendingWrite(journal, link.id) &&
-          journal.get(pending).outcome === "SUCCEEDED" &&
-          journal.get("write:" + pending).link.approval === link.approval
-        ) {
-          requireAction(await result(pending));
-          link = binding(link.id);
-        }
       }
       const row = await detail(link.id);
+      if (link.approval) {
+        // Restore only the confirmed editorial snapshot. Quantity and price
+        // can change independently after a successful content update.
+        const pending = pendingAdverts(journal).get(link.id);
+        const decision = pending && journal.get(pending);
+        if (
+          decision?.outcome === "SUCCEEDED" &&
+          decision.command?.operation === "UPDATE_CONTENT" &&
+          !hasPendingWrite(journal, link.id)
+        ) {
+          const intent = journal.get("write:" + pending);
+          const saved = intent.link;
+          if (saved.approval === link.approval) {
+            readManaged(row, saved);
+            requireAction(digest(editable(row)) === saved.content);
+            if (saved.content !== link.content)
+              journal.put(linkKey(link.id), saved);
+            journal.put("write:" + pending, {
+              ...intent,
+              result: {
+                namespace: identity.namespace,
+                externalOfferId: link.id,
+              },
+            });
+            pendingAdverts(journal).delete(link.id);
+            link = saved;
+          }
+        }
+      }
       before = digest(row);
       plan = await planUpdate({ action, row, link, allowIncrease, profile });
       if (action.type === "CONTENT")
